@@ -42,8 +42,8 @@ Nuncius is a Grasshopper plugin for exchanging geometry and data trees with Torq
 | 分組 | 元件 | 輸入 | 輸出 | 功能 |
 | --- | --- | --- | --- | --- |
 | Session | [Connect to Torquetum](src/Nuncius/ConnectToTorquetum.cs) | Pairing Code、Connect | Project、Status | 以單次配對碼建立目前 Grasshopper 文件的連線。 |
-| Convert | [Build Geometry Collection](src/Nuncius/GeometryCollectionComponents.cs) | Geometry、Source Units | Collection、Diagnostics | 將 Rhino 幾何與分支轉成以公尺為單位的交換資料。 |
-| Convert | [Unpack Geometry Collection](src/Nuncius/GeometryCollectionComponents.cs) | Collection、Target Units | Geometry、Diagnostics | 將交換資料轉回 Rhino 幾何，保留分支與資料位置。 |
+| Convert | [Build Geometry Collection](src/Nuncius/GeometryCollectionComponents.cs) | Geometry | Collection、Diagnostics | 依 Rhino 文件的模型單位將幾何換算成公尺，並保留資料樹。 |
+| Convert | [Unpack Geometry Collection](src/Nuncius/GeometryCollectionComponents.cs) | Collection | Geometry、Diagnostics | 將公尺換回 Rhino 文件的模型單位，保留分支與資料位置。 |
 | Exchange | [Send Geometry](src/Nuncius/SendGeometry.cs) | Project、Collection、ID、Send | Status | 按 Send 將一棵幾何樹送到相同 ID，供 Asterism 讀取。 |
 | Exchange | [Read Geometry](src/Nuncius/ReadGeometry.cs) | Project、ID、Read | Collection、Status | 按 Read 取得對應 Asterism Geometry Output 最近一次送出的結果。 |
 
@@ -75,7 +75,7 @@ Rhino 與提供 **Tor API V0.0** 的 Torquetum Desktop 或本機 Web 須在同�
 
 Nuncius 在目前電腦上記住這個元件的授權。重新開啟同一個 Torquetum Project 和 Grasshopper 定義後，**Connect** 開啟時會恢復連線。若 Grasshopper 先開啟，在 Torquetum 開好專案後重開 **Connect** 即可。重連密鑰存於目前使用者的本機資料，Grasshopper 定義保存用來識別連線的元件 ID。要撤銷時，在 Torquetum 的 **External Connections** 按該授權的 **Revoke**。
 
-Build 與 Unpack 可離線操作。省略單位腳位時，依 Grasshopper 定義所關聯的 Rhino 文件模型單位換算。交換會保留分支路徑、分支內順序、空分支和 null 槽。圖塊、點雲和不連通的 BRep 會在原分支展開，每個展開項目依序放在原項目的位置。
+Build 與 Unpack 可離線操作，會讀取 Grasshopper 定義所關聯的 Rhino 文件模型單位。Tor API 以公尺交換，Torquetum 依專案設定顯示尺寸。交換會保留分支路徑、分支內順序、空分支和 null 槽。圖塊、點雲和不連通的 BRep 會在原分支展開，每個展開項目依序放在原項目的位置。
 
 兩個方向都以 ID 保留最近一次送出的一份資料。改動上游幾何後，依序按 **Send → Read** 更新接收端。**Connect** 切成 `False` 會取消本地等待並清除連線，Torquetum 已受理的寫入仍可完成。
 

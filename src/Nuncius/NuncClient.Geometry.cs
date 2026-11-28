@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 
 namespace Torquetum.Nuncius;
 
+// Geometry exchange sends one collection per input revision and reads published output snapshots.
 internal static partial class NuncClient
 {
     private const string AsterismRoute = ApiPrefix + "/asterism";
@@ -25,6 +26,7 @@ internal static partial class NuncClient
         if (collection.GeometryCount == 0)
             throw new NuncConnectionException("Connect a collection that contains geometry.");
 
+        // Use the input's current strong ETag to prevent overwriting a newer revision.
         var access = await project.AccessAsync(documentId, cancellation).ConfigureAwait(false);
         using var discovery = access.Request(HttpMethod.Get, $"{AsterismRoute}/ports");
         var listing = await SendAsync<PortDirectory>(discovery, cancellation).ConfigureAwait(false);
@@ -52,6 +54,7 @@ internal static partial class NuncClient
                 throw new NuncConnectionException("Torquetum returned an invalid receipt address.");
         }
 
+        // An accepted write is pending until its receipt confirms the project committed it.
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         wait.CancelAfter(TimeSpan.FromSeconds(15));
         try

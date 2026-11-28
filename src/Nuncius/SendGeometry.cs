@@ -3,11 +3,13 @@ using Grasshopper.Kernel;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Publishes the current Collection to one Asterism input when the user presses Send.</summary>
 public sealed class SendGeometry : NuncAsyncComponent
 {
     private sealed record Target(ProjectSession Project, string Id);
 
     private Target? _target;
+    // Track the acknowledged snapshot without keeping old geometry alive.
     private WeakReference<GeometryCollection>? _sent;
 
     public SendGeometry()

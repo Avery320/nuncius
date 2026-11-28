@@ -6,6 +6,7 @@ using Grasshopper.Kernel.Types;
 
 namespace Torquetum.Nuncius;
 
+// Keep every failure in the output tree and show the first one on the component.
 internal static class CollectionOutputs
 {
     internal static void WriteDiagnostics(GH_Component component, IGH_DataAccess data, int index,
@@ -21,6 +22,7 @@ internal static class CollectionOutputs
     }
 }
 
+/// <summary>Builds a metre-based Collection from geometry in the associated Rhino document.</summary>
 public sealed class BuildGeometryCollection : GH_Component
 {
     public BuildGeometryCollection()
@@ -33,9 +35,7 @@ public sealed class BuildGeometryCollection : GH_Component
     protected override void RegisterInputParams(GH_InputParamManager manager)
     {
         manager.AddGenericParameter("Geometry", "Geometry", "Rhino geometry data tree.", GH_ParamAccess.tree);
-        manager.AddTextParameter("Source Units", "Source Units", "Rhino unit name or mm, cm, m, in or ft. Uses the Rhino document when omitted.",
-            GH_ParamAccess.item);
-        manager[0].Optional = manager[1].Optional = true;
+        manager[0].Optional = true;
     }
 
     protected override void RegisterOutputParams(GH_OutputParamManager manager)
@@ -52,10 +52,8 @@ public sealed class BuildGeometryCollection : GH_Component
             data.GetDataTree<IGH_Goo>(0, out var geometry);
             if (Params.Input[0].SourceCount == 0 && (geometry == null || geometry.PathCount == 0))
                 throw CollectionFormatException.At("GEOMETRY_MISSING", "Connect a Rhino geometry tree.");
-            string? units = null;
-            data.GetData(1, ref units);
             var document = OnPingDocument()?.RhinoDocument;
-            var scale = GeometryCollectionConverter.MetresPerUnit(units, document);
+            var scale = GeometryCollectionConverter.MetresPerUnit(document?.ModelUnitSystem);
             var collection = GeometryCollectionConverter.Build(geometry ?? new GH_Structure<IGH_Goo>(), scale, diagnostics, document);
             if (collection != null)
                 data.SetData(0, new NuncCollection(collection));
@@ -69,6 +67,7 @@ public sealed class BuildGeometryCollection : GH_Component
     }
 }
 
+/// <summary>Reconstructs a Collection in the associated Rhino document's model units.</summary>
 public sealed class UnpackGeometryCollection : GH_Component
 {
     public UnpackGeometryCollection()
@@ -78,13 +77,8 @@ public sealed class UnpackGeometryCollection : GH_Component
     public override Guid ComponentGuid => new("41b84810-df87-4080-b29b-b731a9d53196");
     protected override System.Drawing.Bitmap Icon => ComponentIcons.Load("UnpackCollection");
 
-    protected override void RegisterInputParams(GH_InputParamManager manager)
-    {
+    protected override void RegisterInputParams(GH_InputParamManager manager) =>
         manager.AddParameter(new NuncCollectionParameter());
-        manager.AddTextParameter("Target Units", "Target Units", "Rhino unit name or mm, cm, m, in or ft. Uses the Rhino document when omitted.",
-            GH_ParamAccess.item);
-        manager[1].Optional = true;
-    }
 
     protected override void RegisterOutputParams(GH_OutputParamManager manager)
     {
@@ -102,10 +96,8 @@ public sealed class UnpackGeometryCollection : GH_Component
         data.DisableGapLogic();
         try
         {
-            string? units = null;
-            data.GetData(1, ref units);
             var document = OnPingDocument()?.RhinoDocument;
-            var scale = GeometryCollectionConverter.MetresPerUnit(units, document);
+            var scale = GeometryCollectionConverter.MetresPerUnit(document?.ModelUnitSystem);
             if (GeometryCollectionConverter.Unpack(collection, 1 / scale, diagnostics, document) is { } geometry)
                 data.BlitData(0, geometry, overwrite: true);
         }

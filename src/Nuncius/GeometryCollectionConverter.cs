@@ -10,6 +10,7 @@ using Rhino.Geometry;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Converts Rhino objects and Grasshopper trees to and from the Tor API geometry contract.</summary>
 internal static class GeometryCollectionConverter
 {
     private const double ParameterTolerance = 1e-10;
@@ -18,31 +19,13 @@ internal static class GeometryCollectionConverter
     private sealed record StepItem(GeometryBase Shape, Transform? Placement,
         object?[] Slots, int Slot, int[] Path, int SourceIndex);
 
-    internal static double MetresPerUnit(string? explicitUnit, RhinoDoc? document)
+    // Both directions use the document scale. The Collection itself always uses metres.
+    internal static double MetresPerUnit(UnitSystem? units)
     {
-        var units = UnitSystem.Unset;
-        if (explicitUnit is null)
-            units = document?.ModelUnitSystem ?? UnitSystem.Unset;
-        else
-        {
-            var name = explicitUnit.Trim();
-            name = name.ToLowerInvariant() switch
-            {
-                "m" => nameof(UnitSystem.Meters),
-                "cm" => nameof(UnitSystem.Centimeters),
-                "mm" => nameof(UnitSystem.Millimeters),
-                "in" => nameof(UnitSystem.Inches),
-                "ft" => nameof(UnitSystem.Feet),
-                _ => name,
-            };
-            if (!Enum.TryParse(name, true, out units)
-                || !string.Equals(Enum.GetName(units), name, StringComparison.OrdinalIgnoreCase))
-                units = UnitSystem.Unset;
-        }
-        if (units is UnitSystem.None or UnitSystem.Unset or UnitSystem.CustomUnits)
+        if (units is null or UnitSystem.None or UnitSystem.Unset or UnitSystem.CustomUnits)
             throw CollectionFormatException.At("UNIT_UNAVAILABLE",
-                "Set a supported unit such as Millimeters, Centimeters, Meters or Inches.");
-        var scale = RhinoMath.UnitScale(units, UnitSystem.Meters);
+                "Set a supported model unit in the Rhino document, such as Millimeters or Meters.");
+        var scale = RhinoMath.UnitScale(units.Value, UnitSystem.Meters);
         return scale > 0 && double.IsFinite(scale)
             ? scale
             : throw CollectionFormatException.At("UNIT_UNAVAILABLE", "Cannot convert this Rhino document unit.");
@@ -82,7 +65,7 @@ internal static class GeometryCollectionConverter
         if (diagnostics.Count != 0)
             return null;
 
-        // Finish the native conversions before serializing the Collection.
+        // Export CAD only after the rest of the tree has passed conversion.
         double? toleranceMetres = null;
         foreach (var (shape, placement, slots, slot, path, index) in cad)
         {
@@ -113,6 +96,7 @@ internal static class GeometryCollectionConverter
             if (diagnostic is { Path: { } path, ItemIndex: int index } &&
                 branches.Find(branch => branch.Path.AsSpan().SequenceEqual(path)).Slots is { } slots)
             {
+                // An expanded block, point cloud or BRep can occupy several wire slots.
                 var sources = slots.SelectMany((slot, source) => Enumerable.Repeat(source,
                     slot is object?[] group ? Flatten(group).Count() : 1));
                 diagnostic = diagnostic with { ItemIndex = sources.ElementAt(index) };
@@ -139,6 +123,7 @@ internal static class GeometryCollectionConverter
                         var members = definition.GetObjects();
                         if (members is not { Length: > 0 })
                             throw CollectionFormatException.At("EMPTY_BLOCK", "The block definition contains no geometry.");
+                        // Apply each nested instance transform in its parent's coordinate space.
                         var world = placement is { } parent ? parent * instance.Xform : instance.Xform;
                         if (!world.IsAffine || !world.TryGetInverse(out _))
                             throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "The block placement must be affine and invertible.");
@@ -175,6 +160,7 @@ internal static class GeometryCollectionConverter
         }
     }
 
+    // Expansion arrays contribute more items to the same branch. Null slots keep their position.
     private static IEnumerable<object?> Flatten(object?[] slots)
     {
         foreach (var slot in slots)
@@ -215,6 +201,7 @@ internal static class GeometryCollectionConverter
         if (diagnostics.Count == 0)
             return geometry;
 
+        // The conversion is atomic. Release native objects from the discarded result.
         foreach (var branch in geometry.Branches)
         foreach (var item in branch)
         {
@@ -282,6 +269,7 @@ internal static class GeometryCollectionConverter
             return EncodePolyline(points, scale, closed, keepDomain ? domain : null);
         }
 
+        // Sample curved spans in Rhino model units before scaling the vertices to metres.
         var tolerance = document?.ModelAbsoluteTolerance ?? 0;
         if (!double.IsFinite(tolerance) || tolerance <= 0)
             tolerance = DefaultCurveToleranceMetres / scale;
@@ -339,6 +327,7 @@ internal static class GeometryCollectionConverter
 
     private static object EncodeMesh(Mesh original, double scale)
     {
+        // Quad triangulation changes Rhino geometry, so run it on a copy.
         using var copy = original.Faces.QuadCount == 0 ? null : original.DuplicateMesh();
         var mesh = copy ?? original;
         if (copy != null && !copy.Faces.ConvertQuadsToTriangles())
@@ -388,6 +377,7 @@ internal static class GeometryCollectionConverter
     {
         var points = item.GetProperty("points").EnumerateArray().Select(point => Point(point, scale)).ToList();
         var closed = item.GetProperty("closed").GetBoolean();
+        // Rhino represents closure with a repeated endpoint.
         if (closed)
             points.Add(points[0]);
         var curve = new PolylineCurve(points);
@@ -411,6 +401,7 @@ internal static class GeometryCollectionConverter
 
     private static Plane ReadPlane(JsonElement item, double scale)
     {
+        // Rebuild a right-handed frame from the wire normal and X-axis direction.
         var normal = Vector(item.GetProperty("normal"));
         normal.Unitize();
         var y = Vector3d.CrossProduct(normal, Vector(item.GetProperty("direction")));
@@ -424,6 +415,7 @@ internal static class GeometryCollectionConverter
         var result = new Mesh();
         try
         {
+            // Check coordinates after insertion because Rhino can store mesh vertices as floats.
             result.Vertices.UseDoublePrecisionVertices = true;
             foreach (var value in item.GetProperty("positions").EnumerateArray())
             {
@@ -457,6 +449,7 @@ internal static class GeometryCollectionConverter
         return point.IsValid ? point : throw CollectionFormatException.At("PRECISION_LOSS", "The target Rhino coordinates are invalid.");
     }
     private static Vector3d Vector(JsonElement value) => new(value[0].GetDouble(), value[1].GetDouble(), value[2].GetDouble());
+    // Curve parameters are independent of the document's length unit.
     private static Interval ReadDomain(JsonElement value, Interval fallback) =>
         value.TryGetProperty("domain", out var domain) ? Interval(domain, 1) : fallback;
 

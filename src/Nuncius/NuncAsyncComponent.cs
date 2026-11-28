@@ -11,6 +11,7 @@ using EtoApplication = Eto.Forms.Application;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Coordinates button-driven requests with the Grasshopper solution and document lifecycle.</summary>
 public abstract class NuncAsyncComponent : GH_Component
 {
     private CancellationTokenSource? _operation;
@@ -28,6 +29,7 @@ public abstract class NuncAsyncComponent : GH_Component
 
     protected T? SingleInput<T>(IGH_DataAccess data, int index) where T : class
     {
+        // A request has one target. Reject lists before Grasshopper can iterate over them.
         T? value = null;
         return Params.Input[index].VolatileDataCount == 1 && data.GetData(index, ref value) ? value : null;
     }
@@ -40,6 +42,7 @@ public abstract class NuncAsyncComponent : GH_Component
 
     private protected bool ButtonPressed(IGH_DataAccess data, int index)
     {
+        // A false-to-true transition starts one request, even across multiple solutions.
         var trigger = Params.Input[index].SourceCount > 0 ? SingleInput<GH_Boolean>(data, index) : null;
         var pressed = trigger?.Value == true && !_triggerHigh;
         _triggerHigh = trigger?.Value != false;
@@ -81,6 +84,7 @@ public abstract class NuncAsyncComponent : GH_Component
             });
         }
 
+        // Publish results on the UI thread only while this request still owns the component.
         EtoApplication.Instance.AsyncInvoke(() =>
         {
             var current = ReferenceEquals(_operation, operation);
@@ -116,6 +120,7 @@ public abstract class NuncAsyncComponent : GH_Component
 
     protected void RequestSolution(GH_Document document)
     {
+        // Wait for the current solution to finish before expiring downstream components.
         if (document.SolutionDepth > 0)
         {
             document.SolutionEnd -= OnSolutionEnd;
@@ -141,6 +146,7 @@ public abstract class NuncAsyncComponent : GH_Component
 
     private void InvalidateDocument(GH_Document? document)
     {
+        // A moved or reopened component must establish a fresh runtime session.
         if (document != null)
             document.SolutionEnd -= OnSolutionEnd;
         CancelRequest();

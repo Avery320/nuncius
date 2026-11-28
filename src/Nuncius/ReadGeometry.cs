@@ -3,6 +3,7 @@ using Grasshopper.Kernel;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Reads the last published Asterism output snapshot when the user presses Read.</summary>
 public sealed class ReadGeometry : NuncAsyncComponent
 {
     private sealed record Input(ProjectSession Project, string Id);
@@ -36,6 +37,7 @@ public sealed class ReadGeometry : NuncAsyncComponent
         var project = ConnectedProject(data, document);
         var id = ExchangeId(data, 1);
         var next = project != null && id != null ? new Input(project, id) : null;
+        // A previous result belongs only to the connection and ID that produced it.
         if (_input != next)
         {
             CancelRequest();

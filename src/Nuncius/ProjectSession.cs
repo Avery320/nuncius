@@ -9,6 +9,7 @@ using Grasshopper.Kernel.Types;
 
 namespace Torquetum.Nuncius;
 
+// The project ID identifies the saved project. The instance ID identifies its current runtime.
 internal sealed record ProjectStatus(
     string ProjectId, Guid InstanceId, string ProjectName, bool CanRead, bool CanWrite,
     string? AvailabilityReason, int MaxBodyBytes)
@@ -26,6 +27,7 @@ internal sealed record ProjectAccess(Uri Endpoint, ProjectStatus Status, string 
     }
 }
 
+/// <summary>Holds the live authorization for a single Grasshopper runtime document.</summary>
 public sealed class ProjectSession
 {
     private readonly ulong _documentId;
@@ -69,6 +71,7 @@ public sealed class ProjectSession
         if (documentId != _documentId)
             throw new NuncConnectionException("Pair with the project again.", pairingRequired: true);
 
+        // Concurrent components share one renewal for the same project session.
         await _renewal.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
@@ -87,6 +90,7 @@ public sealed class ProjectSession
                 return access;
 
             var next = await NuncClient.ResumeAccessAsync(_remembered, target, cancellation).ConfigureAwait(false);
+            // A disconnect during renewal must leave the session closed.
             if (!ReferenceEquals(Interlocked.CompareExchange(ref _access, next, access), access))
                 throw new NuncConnectionException("Pair with the project again.", pairingRequired: true);
             Status = next.Status;
@@ -96,6 +100,7 @@ public sealed class ProjectSession
     }
 }
 
+/// <summary>Passes a live session between components during a Grasshopper solution.</summary>
 public sealed class NuncProject : GH_Goo<ProjectSession?>
 {
     public NuncProject() { }
@@ -107,6 +112,7 @@ public sealed class NuncProject : GH_Goo<ProjectSession?>
     public override IGH_Goo Duplicate() => new NuncProject(Value);
     public override object ScriptVariable() => ToString();
     public override string ToString() => IsValid && Value is { } session ? session.Status.ProjectName : "Disconnected Nuncius project";
+    // Persist the parameter shell only. Authorization is restored through the connector.
     public override bool Write(GH_IWriter writer) => true;
     public override bool Read(GH_IReader reader)
     {
@@ -115,6 +121,7 @@ public sealed class NuncProject : GH_Goo<ProjectSession?>
     }
 }
 
+/// <summary>Collects one live project session on a typed Grasshopper port.</summary>
 public sealed class NuncProjectParameter : GH_Param<NuncProject>
 {
     public NuncProjectParameter()

@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Grasshopper.Kernel.Types;
+using Rhino;
 using Rhino.Geometry;
 using Torquetum.Nuncius;
 
@@ -17,6 +18,7 @@ if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] != "--exchange"))
 AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(args[0]));
 await NuncChecks.Run(args[1], args.Length == 3);
 
+// Run offline checks by default. The exchange check requires a paired local Asterism graph.
 internal static class NuncChecks
 {
     internal static async Task Run(string fixturePath, bool exchange)
@@ -50,14 +52,16 @@ internal static class NuncChecks
         branch[1]!.AsObject().Remove("normal");
         Reject(tree, "normal");
 
+        // Keep an empty branch and a null slot to exercise the original tree layout.
         tree["branches"]![2]!["items"] = new JsonArray();
         tree["branches"]![0]!["items"]![2]!.AsObject().Remove("domain");
+        var metresPerCentimetre = GeometryCollectionConverter.MetresPerUnit(UnitSystem.Centimeters);
         var diagnostics = new List<CollectionDiagnostic>();
-        var geometry = GeometryCollectionConverter.Unpack(Parse(tree.ToJsonString()), 100d, diagnostics, null)!;
+        var geometry = GeometryCollectionConverter.Unpack(Parse(tree.ToJsonString()), 1 / metresPerCentimetre, diagnostics, null)!;
         Check(geometry.Paths[2].Indices.SequenceEqual(new[] { 3, 0, 7 })
             && geometry.Branches[0][1] == null && geometry.Branches[1].Count == 0, "Grasshopper tree structure");
         Check(geometry.Branches[0][0] is GH_Point point && point.Value == new Point3d(100, 200, 300), "metres to centimetres");
-        var roundTrip = GeometryCollectionConverter.Build(geometry, 0.01d, diagnostics, null);
+        var roundTrip = GeometryCollectionConverter.Build(geometry, metresPerCentimetre, diagnostics, null);
         Check(roundTrip != null && diagnostics.Count == 0
             && roundTrip.Payload.GetProperty("branches")[0].GetProperty("items")[0].GetProperty("position")[0].GetDouble() == 1,
             "centimetres to metres");
@@ -70,12 +74,12 @@ internal static class NuncChecks
         quad.Vertices.Add(0, 100, 0);
         quad.Faces.AddFace(0, 1, 2, 3);
         geometry.Append(new GH_Mesh(quad), path);
-        var triangulated = GeometryCollectionConverter.Build(geometry, 0.01d, diagnostics, null);
+        var triangulated = GeometryCollectionConverter.Build(geometry, metresPerCentimetre, diagnostics, null);
         Check(diagnostics.Count == 0
             && triangulated?.Payload.GetProperty("branches")[1].GetProperty("items")[0].GetProperty("triangles").GetArrayLength() == 2
             && quad.Faces.QuadCount == 1, "a quad is triangulated without diagnostics or changes to the source mesh");
         geometry.Append(new GH_Integer(1), path);
-        Check(GeometryCollectionConverter.Build(geometry, 0.01d, diagnostics, null) == null
+        Check(GeometryCollectionConverter.Build(geometry, metresPerCentimetre, diagnostics, null) == null
             && diagnostics.Count == 1 && diagnostics[0] is { Code: "UNSUPPORTED_GEOMETRY", ItemIndex: 1, Path: { } failedPath }
             && failedPath.SequenceEqual(path.Indices), "conversion errors retain their source location");
 
@@ -113,6 +117,7 @@ internal static class NuncChecks
         Check(initial[0].GetProperty("items")[1].ValueKind == JsonValueKind.Null
             && initial[1].GetProperty("items").GetArrayLength() == 0, "HTTP read preserves null and empty branches");
 
+        // Write a different value to the same ID and verify that Read returns that publication.
         cad["branches"]![2]!["items"]![0]!["position"]![0] = 1.493;
         var final = await RoundTrip(Parse(cad.ToJsonString()));
         Check(final[2].GetProperty("items")[0].GetProperty("position")[0].GetDouble() == 1.493

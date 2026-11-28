@@ -7,6 +7,7 @@ using Rhino.Geometry;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Locates a local conversion failure or a Tor API rejection within a geometry tree.</summary>
 internal sealed record CollectionDiagnostic(string? Code, string? Message, int[]? Path = null,
     int? ItemIndex = null, string? Field = null, string? Reason = null)
 {
@@ -67,6 +68,7 @@ public sealed class GeometryCollection
     {
         CollectionFields.Check(payload);
 
+        // A slot can be null. Count it for tree layout and exclude it from the geometry total.
         var source = payload.GetProperty("branches");
         var entries = Elements(source, "branches");
         var branches = new List<(int[] Path, JsonElement Value)>(source.GetArrayLength());
@@ -106,6 +108,7 @@ public sealed class GeometryCollection
 
         if (outOfOrder)
         {
+            // Preserve the original payload when its paths are already in Grasshopper order.
             branches.Sort((left, right) => left.Path.AsSpan().SequenceCompareTo(right.Path));
             for (var index = 1; index < branches.Count; index++)
                 if (branches[index - 1].Path.AsSpan().SequenceEqual(branches[index].Path))
@@ -121,6 +124,7 @@ public sealed class GeometryCollection
     internal static JsonElement Snapshot<T>(IEnumerable<T> branches) => JsonSerializer.SerializeToElement(
         new { schemaVersion = SchemaVersion, units = "m", space = "project", branches }, SnapshotOptions);
 
+    // The embedded schema governs fields. These checks enforce geometry invariants across fields.
     private static void CheckItem(JsonElement item)
     {
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("kind", out var value))
@@ -189,6 +193,7 @@ public sealed class GeometryCollection
             previous = current;
             index++;
         }
+        // Closure is carried separately in the contract, so the closing vertex is implicit.
         if (closed && (previous == first || !hasThird))
             throw Invalid("A closed polyline needs three distinct vertices and no repeated closing vertex.", "points");
     }
@@ -227,6 +232,7 @@ public sealed class GeometryCollection
             var c = Integer(face[2], "triangles", index);
             if (a >= points.Length || b >= points.Length || c >= points.Length)
                 throw CollectionFormatException.At("MESH_INDEX_OUT_OF_RANGE", "A triangle refers to a missing vertex.", IndexedField("triangles", index));
+            // The cross product vanishes for repeated or collinear vertices.
             var normal = Vector3d.CrossProduct(points[b] - points[a], points[c] - points[a]);
             if (normal == Vector3d.Zero || !double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
                 throw Invalid("A triangle must have a finite, nonzero area.", IndexedField("triangles", index));

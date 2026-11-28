@@ -8,6 +8,7 @@ using System.Text.Json;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Stores per-user reconnect credentials and locates a running Torquetum project.</summary>
 internal sealed record RememberedConnection(string ProjectId, string Locator, string Secret, string PairingCodeHash)
 {
     private sealed record PublishedProject(int Port, Guid InstanceId, int ProcessId);
@@ -27,6 +28,7 @@ internal sealed record RememberedConnection(string ProjectId, string Locator, st
 
     private static string FilePath(Guid connector) => Path.Combine(LocalDirectory, "nuncius", $"{connector:N}.json");
 
+    // A different pairing code requests a new grant for this connector.
     internal bool Matches(string? code) => string.IsNullOrWhiteSpace(code) || Hash(Encoding.UTF8.GetBytes(code)) == PairingCodeHash;
 
     internal static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -48,6 +50,7 @@ internal sealed record RememberedConnection(string ProjectId, string Locator, st
 
     internal void Save(Guid connector)
     {
+        // Stage each write so a partial write leaves the previous credentials available.
         var path = FilePath(connector);
         var staged = path + $".{Guid.NewGuid():N}.tmp";
         try
@@ -85,6 +88,7 @@ internal sealed record RememberedConnection(string ProjectId, string Locator, st
                 var location = ReadLocation(file);
                 if (location == null) continue;
                 var target = (new Uri($"http://127.0.0.1:{location.Port}"), location.InstanceId);
+                // Keep an existing runtime when multiple copies of the project are open.
                 if (location.InstanceId == preferredInstance) return target;
                 if (found != null) ambiguous = true;
                 found = target;
@@ -104,6 +108,7 @@ internal sealed record RememberedConnection(string ProjectId, string Locator, st
             if (location is not { Port: > 0 and <= 65535, ProcessId: > 0 }
                 || location.InstanceId == Guid.Empty || Path.GetFileNameWithoutExtension(file) != location.InstanceId.ToString("D")) return null;
             using var process = Process.GetProcessById(location.ProcessId);
+            // A process started after this record was written has reused the PID.
             return !process.HasExited && process.StartTime.ToUniversalTime() <= File.GetLastWriteTimeUtc(file) ? location : null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException

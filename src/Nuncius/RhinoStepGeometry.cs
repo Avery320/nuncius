@@ -9,6 +9,7 @@ using Rhino.Geometry;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Checks the STEP text envelope and removes identifying metadata from exports.</summary>
 internal static class StepText
 {
     internal static readonly UTF8Encoding Utf8 = new(false, true);
@@ -53,6 +54,7 @@ internal static class StepText
     }
 }
 
+/// <summary>Uses Rhino's STEP reader and writer for connected faces, shells and solids.</summary>
 internal static class RhinoStepGeometry
 {
     private const double MinimumToleranceMetres = 1e-6;
@@ -66,6 +68,7 @@ internal static class RhinoStepGeometry
             throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "Rhino could not place a block BRep.");
         Scale(shape, metresPerUnit);
         var type = ShapeType(shape);
+        // One STEP item represents one connected shape in the exchange contract.
         var parts = shape.GetConnectedComponents();
         try
         {
@@ -115,7 +118,7 @@ internal static class RhinoStepGeometry
             try
             {
                 // Use the units Rhino assigned to the imported coordinates.
-                var sourceMetres = GeometryCollectionConverter.MetresPerUnit(null, document);
+                var sourceMetres = GeometryCollectionConverter.MetresPerUnit(document.ModelUnitSystem);
                 Scale(shape, sourceMetres * targetUnitsPerMetre);
                 if (ShapeType(shape) != expectedType)
                     throw CollectionFormatException.At("INVALID_STEP", "The imported shape does not match its face, shell or solid declaration.", "shapeType");
@@ -139,7 +142,7 @@ internal static class RhinoStepGeometry
             return MinimumToleranceMetres;
         try
         {
-            var tolerance = document.ModelAbsoluteTolerance * GeometryCollectionConverter.MetresPerUnit(null, document);
+            var tolerance = document.ModelAbsoluteTolerance * GeometryCollectionConverter.MetresPerUnit(document.ModelUnitSystem);
             return double.IsFinite(tolerance) ? Math.Max(tolerance, MinimumToleranceMetres) : MinimumToleranceMetres;
         }
         catch (CollectionFormatException) { return MinimumToleranceMetres; }
@@ -176,6 +179,7 @@ internal static class RhinoStepGeometry
             var directory = Directory.CreateTempSubdirectory("nunc-step-");
             try
             {
+                // Use a separate model so STEP I/O cannot change the user's Rhino document.
                 using var document = RhinoDoc.CreateHeadless(null)
                     ?? throw CollectionFormatException.At("STEP_UNAVAILABLE", "Rhino could not open an isolated document for STEP exchange.");
                 document.ModelUnitSystem = UnitSystem.Meters;

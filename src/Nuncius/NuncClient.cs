@@ -11,11 +11,13 @@ using System.Threading.Tasks;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Handles local Tor API requests, project discovery and pairing credentials.</summary>
 internal static partial class NuncClient
 {
     private const string InvitationPrefix = "TORAPI.";
     private const string ApiPrefix = "/v0.0";
 
+    // Keep local authorization on the loopback connection that received it.
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
@@ -39,6 +41,7 @@ internal static partial class NuncClient
 
     internal static async Task<ProjectSession?> ConnectAsync(string? code, Guid connector, ulong documentId, CancellationToken cancellation)
     {
+        // A saved connection can resume even when the one-time code has already been used.
         var saved = RememberedConnection.Load(connector);
         if (saved != null && saved.Matches(code))
         {
@@ -62,6 +65,7 @@ internal static partial class NuncClient
     internal static async Task<ProjectAccess> ResumeAccessAsync(RememberedConnection saved,
         (Uri Endpoint, Guid InstanceId) target, CancellationToken cancellation)
     {
+        // The resume credential combines the current runtime ID and the saved proof.
         var bytes = new byte[48];
         Convert.FromHexString(target.InstanceId.ToString("N")).CopyTo(bytes, 0);
         DecodeBase64Url(saved.Secret).CopyTo(bytes, 16);
@@ -131,6 +135,7 @@ internal static partial class NuncClient
         if (response.StatusCode == expected)
             return response;
 
+        // The caller owns a successful response. Dispose rejected responses here.
         using (response)
         {
             ApiError? error;
@@ -186,6 +191,7 @@ internal static partial class NuncClient
 
     private static Guid? ReadInstanceId(string? credential)
     {
+        // The first sixteen credential bytes identify the issuing Torquetum runtime.
         if (credential is not { Length: 64 })
             return null;
         try
@@ -266,5 +272,6 @@ internal sealed class NuncConnectionException : Exception
         PairingRequired = pairingRequired;
     }
 
+    // Authorization failures invalidate the current session when reported to the canvas.
     public bool PairingRequired { get; }
 }

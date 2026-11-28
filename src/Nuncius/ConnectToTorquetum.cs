@@ -6,6 +6,7 @@ using Grasshopper.Kernel.Types;
 
 namespace Torquetum.Nuncius;
 
+/// <summary>Connects a Grasshopper document to one Torquetum project and supplies its live session.</summary>
 public sealed class ConnectToTorquetum : NuncAsyncComponent
 {
     private string? _attemptedCode;
@@ -44,6 +45,7 @@ public sealed class ConnectToTorquetum : NuncAsyncComponent
             return;
         }
 
+        // A Grasshopper recompute must not submit the same one-time code again.
         var code = SingleInput<string>(data, 0)?.Trim();
         if (!_attempted || (!string.IsNullOrEmpty(code) && code != _attemptedCode))
         {
@@ -70,10 +72,9 @@ public sealed class ConnectToTorquetum : NuncAsyncComponent
 
         data.SetData(0, new NuncProject(connected));
         var project = connected.Status;
-        var access = !project.CanRead ? "unavailable" : project.CanWrite ? "read/write" : "read-only";
         var warning = !project.CanRead || project.AvailabilityReason == "PROJECT_BUSY"
             ? NuncClient.ErrorMessage(project.AvailabilityReason ?? "PROJECT_BUSY") : null;
-        ReportStatus(data, 1, $"{project.ProjectName} ({access})", warning);
+        ReportStatus(data, 1, project.ProjectName, warning);
     }
 
     protected override void AppendAdditionalComponentMenuItems(ToolStripDropDown menu)
