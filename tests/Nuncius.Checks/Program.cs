@@ -62,6 +62,23 @@ internal static class NuncChecks
             && roundTrip.Payload.GetProperty("branches")[0].GetProperty("items")[0].GetProperty("position")[0].GetDouble() == 1,
             "centimetres to metres");
 
+        var path = geometry.Paths[1];
+        using var quad = new Mesh();
+        quad.Vertices.Add(0, 0, 0);
+        quad.Vertices.Add(100, 0, 0);
+        quad.Vertices.Add(100, 100, 0);
+        quad.Vertices.Add(0, 100, 0);
+        quad.Faces.AddFace(0, 1, 2, 3);
+        geometry.Append(new GH_Mesh(quad), path);
+        var triangulated = GeometryCollectionConverter.Build(geometry, 0.01d, diagnostics, null);
+        Check(diagnostics.Count == 0
+            && triangulated?.Payload.GetProperty("branches")[1].GetProperty("items")[0].GetProperty("triangles").GetArrayLength() == 2
+            && quad.Faces.QuadCount == 1, "a quad is triangulated without diagnostics or changes to the source mesh");
+        geometry.Append(new GH_Integer(1), path);
+        Check(GeometryCollectionConverter.Build(geometry, 0.01d, diagnostics, null) == null
+            && diagnostics.Count == 1 && diagnostics[0] is { Code: "UNSUPPORTED_GEOMETRY", ItemIndex: 1, Path: { } failedPath }
+            && failedPath.SequenceEqual(path.Indices), "conversion errors retain their source location");
+
         var cadTree = JsonNode.Parse(cad)!;
         var stepItem = cadTree["branches"]![0]!["items"]![0]!;
         stepItem["shapeType"] = "mesh";
@@ -71,7 +88,7 @@ internal static class NuncChecks
         Check(!sanitized.Contains("/private/source.stp", StringComparison.Ordinal)
             && sanitized[sanitized.IndexOf("DATA;", StringComparison.Ordinal)..] ==
                step[step.IndexOf("DATA;", StringComparison.Ordinal)..], "STEP export keeps geometry and strips private metadata");
-        Console.WriteLine("PASS V0.0 collection, Rhino unit conversion, Grasshopper tree structure and STEP sanitization.");
+        Console.WriteLine("PASS V0.0 collection, Rhino conversion and diagnostics, Grasshopper data trees and STEP sanitization.");
 
         static void Reject(JsonNode tree, string field)
         {

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
@@ -18,11 +17,7 @@ internal static class CollectionOutputs
         data.BlitData(index, result, overwrite: true);
 
         if (diagnostics.Count != 0)
-        {
-            var first = diagnostics.FirstOrDefault(item => !item.Warning) ?? diagnostics[0];
-            component.AddRuntimeMessage(first.Warning ? GH_RuntimeMessageLevel.Warning : GH_RuntimeMessageLevel.Error,
-                first.ToString());
-        }
+            component.AddRuntimeMessage(GH_RuntimeMessageLevel.Error, diagnostics[0].ToString());
     }
 }
 
@@ -46,7 +41,7 @@ public sealed class BuildGeometryCollection : GH_Component
     protected override void RegisterOutputParams(GH_OutputParamManager manager)
     {
         manager.AddParameter(new NuncCollectionParameter());
-        manager.AddTextParameter("Diagnostics", "Diagnostics", "Conversion messages at the original paths and item indices.", GH_ParamAccess.tree);
+        manager.AddTextParameter("Diagnostics", "Diagnostics", "Conversion errors at the original paths and item indices.", GH_ParamAccess.tree);
     }
 
     protected override void SolveInstance(IGH_DataAccess data)
@@ -94,7 +89,7 @@ public sealed class UnpackGeometryCollection : GH_Component
     protected override void RegisterOutputParams(GH_OutputParamManager manager)
     {
         manager.AddGenericParameter("Geometry", "Geometry", "Rhino geometry with the original branch paths and slots.", GH_ParamAccess.tree);
-        manager.AddTextParameter("Diagnostics", "Diagnostics", "Conversion messages at the original paths and item indices.", GH_ParamAccess.tree);
+        manager.AddTextParameter("Diagnostics", "Diagnostics", "Conversion errors at the original paths and item indices.", GH_ParamAccess.tree);
     }
 
     protected override void SolveInstance(IGH_DataAccess data)

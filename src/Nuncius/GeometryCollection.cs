@@ -8,7 +8,7 @@ using Rhino.Geometry;
 namespace Torquetum.Nuncius;
 
 internal sealed record CollectionDiagnostic(string? Code, string? Message, int[]? Path = null,
-    int? ItemIndex = null, string? Field = null, [property: JsonIgnore] bool Warning = false, string? Reason = null)
+    int? ItemIndex = null, string? Field = null, string? Reason = null)
 {
     public override string ToString() => Describe($"{Code}: {Message}");
 

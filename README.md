@@ -88,14 +88,12 @@ Build 與 Unpack 可離線操作。省略單位腳位時，依 Grasshopper 定�
 | 點、直線、平面、盒 | `point`、`line`、`plane`、`box` | 點、直線、平面、盒。 |
 | 矩形、折線、可提取精確頂點的直線組合 | `polyline` | 保留頂點與閉合狀態。原本線段參數等分時也保留原參數範圍。 |
 | 圓、圓弧、橢圓、其他曲線 | `polyline` | Rhino 依來源文件的距離與角度容差取樣，還原為開放或閉合折線。無來源文件時以 0.1 mm 和 1° 為預設。 |
-| Mesh | `triangle-mesh` | 三角 Mesh。Rhino 將四邊面三角化，元件會提示三角化及省略的多邊面分組和頂點屬性。 |
+| Mesh | `triangle-mesh` | 三角 Mesh。Rhino 將四邊面三角化，交換格式保留頂點位置與三角面索引。 |
 | Surface、Extrusion、BRep、SubD | `brep-step` | Rhino BRep。SubD 先由 Rhino 轉為 BRep。不連通的 BRep 拆為獨立的面、殼或實體。 |
 | 點雲 | `point` | 依來源點雲的順序傳送各點的位置。 |
 | Rhino 圖塊 | 依成員幾何而定 | 套用圖塊和巢狀圖塊的變換後，還原展開的幾何。圖塊定義須存在於關聯的 Rhino 文件。 |
 
-**Diagnostics** 會標示近似、參數化變更、展開和省略的屬性。從 Asterism 讀回時，Unpack 依 Collection 中的幾何型別和 Rhino 文件單位還原。
-
-遇到無法轉換的項目，Build 拒絕整份資料樹並在 **Diagnostics** 顯示原分支和從 0 起算的項目位置。修正後再按 **Send → Read**，同 ID 上一次成功送入 Asterism 的資料會保留到新傳輸成功。
+Build 與 Unpack 在轉換成功後直接輸出。遇到無法轉換的項目，會拒絕整份資料樹並在 **Diagnostics** 顯示原因、原分支和從 0 起算的項目位置。修正後再按 **Send → Read**，同 ID 上一次成功送入 Asterism 的資料會保留到新傳輸成功。
 
 ## 本機驗收
 

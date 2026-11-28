@@ -79,7 +79,7 @@ internal static class GeometryCollectionConverter
             }
             branches.Add((path, slots));
         }
-        if (diagnostics.Any(item => !item.Warning))
+        if (diagnostics.Count != 0)
             return null;
 
         // Finish the native conversions before serializing the Collection.
@@ -90,10 +90,6 @@ internal static class GeometryCollectionConverter
             {
                 var shapes = RhinoStepGeometry.Encode(shape, placement, scale,
                     toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document));
-                if (shape is SubD)
-                    diagnostics.Add(new("SUBD_TO_BREP", "Rhino converted the SubD to a BRep.", path, index, Warning: true));
-                if (shapes.Length > 1)
-                    diagnostics.Add(new("BREP_SPLIT", "The disconnected BRep is sent as separate shapes.", path, index, Warning: true));
                 slots[slot] = shapes.Select(part => new { kind = "brep-step", shapeType = part.ShapeType, step = part.Text }).ToArray();
             }
             catch (CollectionFormatException error)
@@ -151,8 +147,6 @@ internal static class GeometryCollectionConverter
                         for (var child = 0; child < contents.Length; child++)
                             Prepare(members[child].Geometry, "block member", memberPlacement, contents, child, path, index);
                         slots[slot] = contents;
-                        if (blocks.Count == 1)
-                            diagnostics.Add(new("BLOCK_EXPANDED", "The block's placed geometry is sent without the block definition.", path, index, Warning: true));
                         return;
                     }
                     finally { blocks.Remove(id); }
@@ -164,7 +158,6 @@ internal static class GeometryCollectionConverter
                         throw CollectionFormatException.At("EMPTY_POINT_CLOUD", "The point cloud contains no points.");
                     slots[slot] = points.Select(point =>
                         EncodePoint(placement is { } pointPlacement ? pointPlacement * point : point, scale)).ToArray();
-                    diagnostics.Add(new("POINT_CLOUD_EXPANDED", "Point positions are sent without point cloud attributes.", path, index, Warning: true));
                     return;
                 }
                 case Brep or Surface or SubD:
@@ -178,7 +171,7 @@ internal static class GeometryCollectionConverter
                 : null;
             if (placement is { } position && (placed == null || !placed.Transform(position) || !placed.IsValid))
                 throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "Rhino could not place a block member.");
-            slots[slot] = EncodeItem(placed ?? value, typeName, scale, document, diagnostics, path, index);
+            slots[slot] = EncodeItem(placed ?? value, typeName, scale, document);
         }
     }
 
@@ -232,8 +225,7 @@ internal static class GeometryCollectionConverter
         return null;
     }
 
-    private static object EncodeItem(object? native, string? typeName, double scale,
-        RhinoDoc? document, List<CollectionDiagnostic> diagnostics, int[] path, int index)
+    private static object EncodeItem(object? native, string? typeName, double scale, RhinoDoc? document)
     {
         object EncodeLine(Point3d from, Point3d to, Interval? domain = null) => new
         {
@@ -253,7 +245,7 @@ internal static class GeometryCollectionConverter
             Rhino.Geometry.Point point => EncodePoint(point.Location, scale),
             Line line => EncodeLine(line.From, line.To),
             LineCurve line => EncodeLine(line.PointAtStart, line.PointAtEnd, line.Domain),
-            Curve curve => EncodeCurve(curve, scale, document, diagnostics, path, index),
+            Curve curve => EncodeCurve(curve, scale, document),
             Polyline polyline => EncodePolyline(polyline, scale),
             Rectangle3d rectangle when rectangle.IsValid => EncodePolyline(rectangle.ToPolyline(), scale),
             Plane plane => EncodeFrame(plane, scale, "plane"),
@@ -262,7 +254,7 @@ internal static class GeometryCollectionConverter
                 kind = "box", plane = EncodeFrame(box.Plane, scale),
                 x = Interval(box.X, scale), y = Interval(box.Y, scale), z = Interval(box.Z, scale),
             },
-            Mesh mesh => EncodeMesh(mesh, scale, diagnostics, path, index),
+            Mesh mesh => EncodeMesh(mesh, scale),
             Arc or Circle or Ellipse or Rectangle3d =>
                 throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not construct a valid curve."),
             _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY",
@@ -277,8 +269,7 @@ internal static class GeometryCollectionConverter
         kind, origin = Point(plane.Origin, scale), normal = Vector(plane.ZAxis), direction = Vector(plane.XAxis),
     };
 
-    private static object EncodeCurve(Curve curve, double scale, RhinoDoc? document,
-        List<CollectionDiagnostic> diagnostics, int[] path, int index)
+    private static object EncodeCurve(Curve curve, double scale, RhinoDoc? document)
     {
         if (!curve.IsValid)
             throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not read a valid curve.");
@@ -288,9 +279,6 @@ internal static class GeometryCollectionConverter
         {
             var domain = curve.Domain;
             var keepDomain = parameters.Length == points.Count && IsUniform(parameters, domain);
-            if (!keepDomain)
-                diagnostics.Add(new("CURVE_REPARAMETERIZED", "Polyline vertices are unchanged and segments use equal parameter intervals.",
-                    path, index, "domain", Warning: true));
             return EncodePolyline(points, scale, closed, keepDomain ? domain : null);
         }
 
@@ -305,8 +293,6 @@ internal static class GeometryCollectionConverter
             || points.Count < (closed ? 4 : 2)
             || (closed ? points.First.DistanceTo(points.Last) > tolerance : IsClosed(points)))
             throw CollectionFormatException.At("CURVE_CONVERSION_FAILED", "Rhino could not approximate the curve while preserving closure.");
-        diagnostics.Add(new("CURVE_APPROXIMATED", $"Rhino approximated the curve as a polyline at {tolerance * scale:G6} m tolerance.",
-            path, index, Warning: true));
         return EncodePolyline(points, scale, closed);
     }
 
@@ -351,21 +337,12 @@ internal static class GeometryCollectionConverter
         return true;
     }
 
-    private static object EncodeMesh(Mesh original, double scale,
-        List<CollectionDiagnostic> diagnostics, int[] path, int index)
+    private static object EncodeMesh(Mesh original, double scale)
     {
         using var copy = original.Faces.QuadCount == 0 ? null : original.DuplicateMesh();
         var mesh = copy ?? original;
-        if (copy != null)
-        {
-            if (!mesh.Faces.ConvertQuadsToTriangles())
-                throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not triangulate the mesh.");
-            diagnostics.Add(new("MESH_TRIANGULATED", "Rhino split quad faces into triangles.", path, index, Warning: true));
-        }
-        if (original.Ngons.Count != 0 || original.VertexColors.Count != 0 || original.Normals.Count != 0
-            || original.TextureCoordinates.Count != 0)
-            diagnostics.Add(new("MESH_ATTRIBUTES_OMITTED",
-                "The collection keeps triangle geometry only. Ngon groups and vertex attributes are not sent.", path, index, Warning: true));
+        if (copy != null && !copy.Faces.ConvertQuadsToTriangles())
+            throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not triangulate the mesh.");
         return new
         {
             kind = "triangle-mesh",
