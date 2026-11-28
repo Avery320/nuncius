@@ -16,7 +16,7 @@ internal static partial class NuncClient
     private sealed record PortDescription(string Id, string Direction, string? ETag);
     private sealed record PortDirectory(PortDescription[] Items);
     private sealed record ReceiptResponse(Guid RequestId, string State, ReceiptResult? Result);
-    private sealed record ReceiptResult(int HttpStatus, string? Id, string? ETag, ErrorDetails? Error);
+    private sealed record ReceiptResult(int HttpStatus, string? Id, string? ETag, CollectionDiagnostic? Error);
 
     internal static async Task SendGeometryAsync(ProjectSession project, ulong documentId, string portId,
         GeometryCollection collection, CancellationToken cancellation)

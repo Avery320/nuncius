@@ -143,13 +143,11 @@ internal static partial class NuncClient
     private static DateTimeOffset? RetryAfter(HttpResponseMessage response) =>
         response.Headers.RetryAfter?.Delta is { } delta ? DateTimeOffset.UtcNow + delta : response.Headers.RetryAfter?.Date;
 
-    private static NuncConnectionException ErrorException(ErrorDetails? error, HttpStatusCode status)
+    private static NuncConnectionException ErrorException(CollectionDiagnostic? error, HttpStatusCode status)
     {
         var message = ErrorMessage(error?.Code, error?.Message);
-        if (error?.Path is { Length: > 0 } path)
-            message += $" Branch {{{string.Join(";", path)}}}" +
-                (error.ItemIndex is { } index ? $", item {index}." : ".");
-        return new NuncConnectionException(message, pairingRequired: status == HttpStatusCode.Unauthorized);
+        return new NuncConnectionException(error?.Describe(message) ?? message,
+            pairingRequired: status == HttpStatusCode.Unauthorized);
     }
 
     internal static string ErrorMessage(string? code, string? serverMessage = null) => code switch
@@ -258,18 +256,7 @@ internal static partial class NuncClient
         public string? Locator { get; init; }
     }
 
-    private sealed class ApiError
-    {
-        public ErrorDetails? Error { get; init; }
-    }
-
-    private sealed class ErrorDetails
-    {
-        public string? Code { get; init; }
-        public string? Message { get; init; }
-        public int[]? Path { get; init; }
-        public int? ItemIndex { get; init; }
-    }
+    private sealed record ApiError(CollectionDiagnostic? Error);
 }
 
 internal sealed class NuncConnectionException : Exception

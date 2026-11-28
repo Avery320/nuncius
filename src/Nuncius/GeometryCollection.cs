@@ -2,24 +2,29 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using Rhino.Geometry;
 
 namespace Torquetum.Nuncius;
 
-internal sealed record CollectionDiagnostic(string Code, string Message, int[]? Path = null,
-    int? ItemIndex = null, string? Field = null, bool Warning = false)
+internal sealed record CollectionDiagnostic(string? Code, string? Message, int[]? Path = null,
+    int? ItemIndex = null, string? Field = null, [property: JsonIgnore] bool Warning = false, string? Reason = null)
 {
-    public override string ToString() =>
-        (ItemIndex is { } index ? $"Item {index}: " : "") + $"{Code}: {Message}"
-        + (Field is null ? "" : $" ({Field})");
+    public override string ToString() => Describe($"{Code}: {Message}");
+
+    internal string Describe(string message) =>
+        (Path is { Length: > 0 } path ? $"Branch {{{string.Join(";", path)}}}: " : "")
+        + (ItemIndex is { } index ? $"Item {index}: " : "") + message
+        + (string.IsNullOrWhiteSpace(Field) ? "" : $" ({Field})")
+        + (string.IsNullOrWhiteSpace(Reason) ? "" : $" [{Reason}]");
 }
 
 internal sealed class CollectionFormatException : FormatException
 {
-    internal CollectionFormatException(CollectionDiagnostic diagnostic) : base(diagnostic.Path is { Length: > 0 } path
-        ? $"Branch {{{string.Join(";", path)}}}: {diagnostic}" : diagnostic.ToString()) =>
-        Diagnostic = diagnostic;
+    internal CollectionFormatException(CollectionDiagnostic diagnostic) => Diagnostic = diagnostic;
 
     internal CollectionDiagnostic Diagnostic { get; }
+    public override string Message => Diagnostic.ToString();
 
     internal static CollectionFormatException At(string code, string message, string? field = null) =>
         new(new CollectionDiagnostic(code, message, Field: field));
@@ -30,6 +35,7 @@ public sealed class GeometryCollection
 {
     internal const int MaxExchangeBytes = 32 * 1024 * 1024;
     private const double MinimumPlaneAxis = 1e-9;
+    private static readonly JsonSerializerOptions SnapshotOptions = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static readonly JsonElement Contract = ReadContract();
     private static readonly JsonElement CollectionProperties = Contract.GetProperty("properties");
     private static readonly JsonElement Definitions = Contract.GetProperty("$defs");
@@ -113,7 +119,7 @@ public sealed class GeometryCollection
         new(new("INVALID_COLLECTION", "Duplicate branch path.", path, Field: "path"));
 
     internal static JsonElement Snapshot<T>(IEnumerable<T> branches) => JsonSerializer.SerializeToElement(
-        new { schemaVersion = SchemaVersion, units = "m", space = "project", branches });
+        new { schemaVersion = SchemaVersion, units = "m", space = "project", branches }, SnapshotOptions);
 
     private static void CheckItem(JsonElement item)
     {
@@ -131,11 +137,9 @@ public sealed class GeometryCollection
             case "line":
                 if (Coordinates(item.GetProperty("start"), "start") == Coordinates(item.GetProperty("end"), "end"))
                     throw Invalid("A line's endpoints must differ.", "end");
-                CheckDomain(item);
                 break;
             case "polyline":
                 CheckPolyline(item);
-                CheckDomain(item);
                 break;
             case "plane":
                 CheckPlane(item);
@@ -157,10 +161,6 @@ public sealed class GeometryCollection
             default:
                 throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "This geometry kind has no Nuncius converter.", "kind");
         }
-    }
-
-    private static void CheckDomain(JsonElement item)
-    {
         if (item.TryGetProperty("domain", out var domain))
             Interval(domain, "domain");
     }
@@ -196,13 +196,12 @@ public sealed class GeometryCollection
     private static void CheckPlane(JsonElement item)
     {
         Coordinates(item.GetProperty("origin"), "origin");
-        var normal = Coordinates(item.GetProperty("normal"), "normal");
-        var direction = Coordinates(item.GetProperty("direction"), "direction");
-        var length = Math.Sqrt(normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z);
+        var normal = (Vector3d)Coordinates(item.GetProperty("normal"), "normal");
+        var direction = (Vector3d)Coordinates(item.GetProperty("direction"), "direction");
+        var length = Math.Sqrt(normal.SquareLength);
         if (!double.IsFinite(length) || length <= MinimumPlaneAxis)
             throw Invalid("A plane needs a nonzero normal.", "normal");
-        var side = Cross((normal.X / length, normal.Y / length, normal.Z / length), direction);
-        var width = Math.Sqrt(side.X * side.X + side.Y * side.Y + side.Z * side.Z);
+        var width = Math.Sqrt(Vector3d.CrossProduct(normal / length, direction).SquareLength);
         if (!double.IsFinite(width) || width <= MinimumPlaneAxis)
             throw Invalid("A plane's direction and normal must not be parallel.", "direction");
     }
@@ -211,7 +210,7 @@ public sealed class GeometryCollection
     {
         var positions = item.GetProperty("positions");
         var vertices = Elements(positions, "positions", 3);
-        var points = new (double X, double Y, double Z)[positions.GetArrayLength()];
+        var points = new Point3d[positions.GetArrayLength()];
         var index = 0;
         foreach (var vertex in vertices)
         {
@@ -228,23 +227,17 @@ public sealed class GeometryCollection
             var c = Integer(face[2], "triangles", index);
             if (a >= points.Length || b >= points.Length || c >= points.Length)
                 throw CollectionFormatException.At("MESH_INDEX_OUT_OF_RANGE", "A triangle refers to a missing vertex.", IndexedField("triangles", index));
-            var normal = Cross(Subtract(points[b], points[a]), Subtract(points[c], points[a]));
-            if (normal == (0, 0, 0) || !double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
+            var normal = Vector3d.CrossProduct(points[b] - points[a], points[c] - points[a]);
+            if (normal == Vector3d.Zero || !double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
                 throw Invalid("A triangle must have a finite, nonzero area.", IndexedField("triangles", index));
             index++;
         }
     }
 
-    private static (double X, double Y, double Z) Subtract((double X, double Y, double Z) a, (double X, double Y, double Z) b) =>
-        (a.X - b.X, a.Y - b.Y, a.Z - b.Z);
-
-    private static (double X, double Y, double Z) Cross((double X, double Y, double Z) a, (double X, double Y, double Z) b) =>
-        (a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
-
-    private static (double X, double Y, double Z) Coordinates(JsonElement value, string field, int index = -1)
+    private static Point3d Coordinates(JsonElement value, string field, int index = -1)
     {
         RequireLength(value, 3, field, index);
-        return (Number(value[0], field, index), Number(value[1], field, index), Number(value[2], field, index));
+        return new Point3d(Number(value[0], field, index), Number(value[1], field, index), Number(value[2], field, index));
     }
 
     private static void Interval(JsonElement value, string field)

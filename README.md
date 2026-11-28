@@ -75,9 +75,27 @@ Rhino 與提供 **Tor API V0.0** 的 Torquetum Desktop 或本機 Web 須在同�
 
 Nuncius 在目前電腦上記住這個元件的授權。重新開啟同一個 Torquetum Project 和 Grasshopper 定義後，**Connect** 開啟時會恢復連線。若 Grasshopper 先開啟，在 Torquetum 開好專案後重開 **Connect** 即可。重連密鑰存於目前使用者的本機資料，Grasshopper 定義保存用來識別連線的元件 ID。要撤銷時，在 Torquetum 的 **External Connections** 按該授權的 **Revoke**。
 
-Build 與 Unpack 可離線操作。省略單位腳位時，依 Grasshopper 定義所關聯的 Rhino 文件模型單位換算。資料樹可混合點、線、折線、平面、盒、三角網格，以及可表示為 STEP 的單一連通面、殼或實體。交換會保留分支路徑、分支內順序、空分支和 null 槽。
+Build 與 Unpack 可離線操作。省略單位腳位時，依 Grasshopper 定義所關聯的 Rhino 文件模型單位換算。交換會保留分支路徑、分支內順序、空分支和 null 槽。圖塊、點雲和不連通的 BRep 會在原分支展開，每個展開項目依序放在原項目的位置。
 
 兩個方向都以 ID 保留最近一次送出的一份資料。改動上游幾何後，依序按 **Send → Read** 更新接收端。**Connect** 切成 `False` 會取消本地等待並清除連線，Torquetum 已受理的寫入仍可完成。
+
+## Rhino 幾何轉換
+
+同一份 Collection 可混合下列各種幾何。Tor API 定義交換用的 JSON 欄位和限制。 [Tor API 幾何格式](https://github.com/Avery320/torquetum-api#幾何格式)
+
+| Rhino 來源 | Collection 格式 | 讀回 Rhino |
+| --- | --- | --- |
+| 點、直線、平面、盒 | `point`、`line`、`plane`、`box` | 點、直線、平面、盒。 |
+| 矩形、折線、可提取精確頂點的直線組合 | `polyline` | 保留頂點與閉合狀態。原本線段參數等分時也保留原參數範圍。 |
+| 圓、圓弧、橢圓、其他曲線 | `polyline` | Rhino 依來源文件的距離與角度容差取樣，還原為開放或閉合折線。無來源文件時以 0.1 mm 和 1° 為預設。 |
+| Mesh | `triangle-mesh` | 三角 Mesh。Rhino 將四邊面三角化，元件會提示三角化及省略的多邊面分組和頂點屬性。 |
+| Surface、Extrusion、BRep、SubD | `brep-step` | Rhino BRep。SubD 先由 Rhino 轉為 BRep。不連通的 BRep 拆為獨立的面、殼或實體。 |
+| 點雲 | `point` | 依來源點雲的順序傳送各點的位置。 |
+| Rhino 圖塊 | 依成員幾何而定 | 套用圖塊和巢狀圖塊的變換後，還原展開的幾何。圖塊定義須存在於關聯的 Rhino 文件。 |
+
+**Diagnostics** 會標示近似、參數化變更、展開和省略的屬性。從 Asterism 讀回時，Unpack 依 Collection 中的幾何型別和 Rhino 文件單位還原。
+
+遇到無法轉換的項目，Build 拒絕整份資料樹並在 **Diagnostics** 顯示原分支和從 0 起算的項目位置。修正後再按 **Send → Read**，同 ID 上一次成功送入 Asterism 的資料會保留到新傳輸成功。
 
 ## 本機驗收
 

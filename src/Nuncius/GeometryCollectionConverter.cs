@@ -5,6 +5,7 @@ using System.Text.Json;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
 using Rhino;
+using Rhino.DocObjects;
 using Rhino.Geometry;
 
 namespace Torquetum.Nuncius;
@@ -12,6 +13,10 @@ namespace Torquetum.Nuncius;
 internal static class GeometryCollectionConverter
 {
     private const double ParameterTolerance = 1e-10;
+    private const double DefaultCurveToleranceMetres = 0.0001;
+
+    private sealed record StepItem(GeometryBase Shape, Transform? Placement,
+        object?[] Slots, int Slot, int[] Path, int SourceIndex);
 
     internal static double MetresPerUnit(string? explicitUnit, RhinoDoc? document)
     {
@@ -47,40 +52,144 @@ internal static class GeometryCollectionConverter
         GH_Structure<IGH_Goo> geometry, double scale,
         List<CollectionDiagnostic> diagnostics, RhinoDoc? document)
     {
-        var branches = new List<object>(geometry.PathCount);
-        double? toleranceMetres = null;
-        double CadTolerance() => toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document);
+        var branches = new List<(int[] Path, object?[] Slots)>(geometry.PathCount);
+        var cad = new List<StepItem>();
+        HashSet<Guid>? activeBlocks = null;
         for (var branchIndex = 0; branchIndex < geometry.PathCount; branchIndex++)
         {
             var path = geometry.Paths[branchIndex].Indices.ToArray();
             var values = geometry.Branches[branchIndex];
-            var items = new object?[values.Count];
-            for (var index = 0; index < values.Count; index++)
+            var slots = new object?[values.Count];
+            for (var index = 0; index < slots.Length; index++)
             {
                 var item = values[index];
                 if (item == null) continue;
                 try
                 {
-                    items[index] = EncodeItem(item, scale, CadTolerance, (code, message) => diagnostics.Add(
-                        new CollectionDiagnostic(code, message, path, index, Warning: true)));
+                    var value = item is GH_ObjectWrapper wrapper ? wrapper.Value : item.ScriptVariable();
+                    if (value is IGH_Goo wrapped)
+                        value = wrapped.ScriptVariable();
+                    Prepare(value is RhinoObject reference ? reference.Geometry : value,
+                        item.TypeName, null, slots, index, path, index);
                 }
                 catch (CollectionFormatException error)
                 {
                     diagnostics.Add(error.Diagnostic with { Path = path, ItemIndex = index });
                 }
             }
-            branches.Add(new { path, items });
+            branches.Add((path, slots));
         }
         if (diagnostics.Any(item => !item.Warning))
             return null;
+
+        // Finish the native conversions before serializing the Collection.
+        double? toleranceMetres = null;
+        foreach (var (shape, placement, slots, slot, path, index) in cad)
+        {
+            try
+            {
+                var shapes = RhinoStepGeometry.Encode(shape, placement, scale,
+                    toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document));
+                if (shape is SubD)
+                    diagnostics.Add(new("SUBD_TO_BREP", "Rhino converted the SubD to a BRep.", path, index, Warning: true));
+                if (shapes.Length > 1)
+                    diagnostics.Add(new("BREP_SPLIT", "The disconnected BRep is sent as separate shapes.", path, index, Warning: true));
+                slots[slot] = shapes.Select(part => new { kind = "brep-step", shapeType = part.ShapeType, step = part.Text }).ToArray();
+            }
+            catch (CollectionFormatException error)
+            {
+                diagnostics.Add(error.Diagnostic with { Path = path, ItemIndex = index });
+                return null;
+            }
+        }
+
         try
         {
-            return GeometryCollection.FromOwnedPayload(GeometryCollection.Snapshot(branches));
+            return GeometryCollection.FromOwnedPayload(GeometryCollection.Snapshot(branches.Select(branch => new
+            {
+                path = branch.Path,
+                items = Flatten(branch.Slots),
+            })));
         }
         catch (CollectionFormatException error)
         {
-            diagnostics.Add(error.Diagnostic);
+            var diagnostic = error.Diagnostic;
+            if (diagnostic is { Path: { } path, ItemIndex: int index } &&
+                branches.Find(branch => branch.Path.AsSpan().SequenceEqual(path)).Slots is { } slots)
+            {
+                var sources = slots.SelectMany((slot, source) => Enumerable.Repeat(source,
+                    slot is object?[] group ? Flatten(group).Count() : 1));
+                diagnostic = diagnostic with { ItemIndex = sources.ElementAt(index) };
+            }
+            diagnostics.Add(diagnostic);
             return null;
+        }
+
+        void Prepare(object? value, string? typeName, Transform? placement,
+            object?[] slots, int slot, int[] path, int index)
+        {
+            switch (value)
+            {
+                case InstanceReferenceGeometry instance:
+                {
+                    var id = instance.ParentIdefId;
+                    var definition = document?.InstanceDefinitions.Find(id, true)
+                        ?? throw CollectionFormatException.At("BLOCK_DEFINITION_MISSING", "The block definition is unavailable in this Rhino document.");
+                    var blocks = activeBlocks ??= new HashSet<Guid>();
+                    if (!blocks.Add(id))
+                        throw CollectionFormatException.At("RECURSIVE_BLOCK", "The block definition contains a recursive reference.");
+                    try
+                    {
+                        var members = definition.GetObjects();
+                        if (members is not { Length: > 0 })
+                            throw CollectionFormatException.At("EMPTY_BLOCK", "The block definition contains no geometry.");
+                        var world = placement is { } parent ? parent * instance.Xform : instance.Xform;
+                        if (!world.IsAffine || !world.TryGetInverse(out _))
+                            throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "The block placement must be affine and invertible.");
+                        Transform? memberPlacement = world.IsIdentity ? null : world;
+                        var contents = new object?[members.Length];
+                        for (var child = 0; child < contents.Length; child++)
+                            Prepare(members[child].Geometry, "block member", memberPlacement, contents, child, path, index);
+                        slots[slot] = contents;
+                        if (blocks.Count == 1)
+                            diagnostics.Add(new("BLOCK_EXPANDED", "The block's placed geometry is sent without the block definition.", path, index, Warning: true));
+                        return;
+                    }
+                    finally { blocks.Remove(id); }
+                }
+                case PointCloud cloud:
+                {
+                    var points = cloud.GetPoints();
+                    if (points is not { Length: > 0 })
+                        throw CollectionFormatException.At("EMPTY_POINT_CLOUD", "The point cloud contains no points.");
+                    slots[slot] = points.Select(point =>
+                        EncodePoint(placement is { } pointPlacement ? pointPlacement * point : point, scale)).ToArray();
+                    diagnostics.Add(new("POINT_CLOUD_EXPANDED", "Point positions are sent without point cloud attributes.", path, index, Warning: true));
+                    return;
+                }
+                case Brep or Surface or SubD:
+                    cad.Add(new((GeometryBase)value, placement, slots, slot, path, index));
+                    return;
+            }
+
+            using var placed = placement is { } transform && value is GeometryBase native
+                ? native is ArcCurve arc && transform.SimilarityType == TransformSimilarityType.NotSimilarity
+                    ? arc.ToNurbsCurve() : native.Duplicate()
+                : null;
+            if (placement is { } position && (placed == null || !placed.Transform(position) || !placed.IsValid))
+                throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "Rhino could not place a block member.");
+            slots[slot] = EncodeItem(placed ?? value, typeName, scale, document, diagnostics, path, index);
+        }
+    }
+
+    private static IEnumerable<object?> Flatten(object?[] slots)
+    {
+        foreach (var slot in slots)
+        {
+            if (slot is object?[] group)
+                foreach (var item in Flatten(group)) yield return item;
+            else
+                yield return slot;
         }
     }
 
@@ -89,7 +198,6 @@ internal static class GeometryCollectionConverter
     {
         var geometry = new GH_Structure<IGH_Goo>();
         double? toleranceMetres = null;
-        double CadTolerance() => toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document);
         foreach (var branch in collection.Payload.GetProperty("branches").EnumerateArray())
         {
             var indices = branch.GetProperty("path").EnumerateArray().Select(value => (int)value.GetDouble()).ToArray();
@@ -100,7 +208,9 @@ internal static class GeometryCollectionConverter
             {
                 try
                 {
-                    geometry.Append(item.ValueKind == JsonValueKind.Null ? null! : DecodeItem(item, scale, CadTolerance), path);
+                    geometry.Append(item.ValueKind == JsonValueKind.Null
+                        ? null!
+                        : DecodeItem(item, scale, document, ref toleranceMetres), path);
                 }
                 catch (CollectionFormatException error)
                 {
@@ -122,82 +232,127 @@ internal static class GeometryCollectionConverter
         return null;
     }
 
-    private static Dictionary<string, object?> EncodeItem(IGH_Goo item, double scale, Func<double> cadTolerance,
-        Action<string, string> warn)
+    private static object EncodeItem(object? native, string? typeName, double scale,
+        RhinoDoc? document, List<CollectionDiagnostic> diagnostics, int[] path, int index)
     {
-        var native = item is GH_ObjectWrapper wrapper ? wrapper.Value : item.ScriptVariable();
-        if (native is IGH_Goo wrapped)
-            native = wrapped.ScriptVariable();
-        Dictionary<string, object?> EncodePoint(Point3d point) => Fields("point", ("position", Point(point, scale)));
-        Dictionary<string, object?> EncodeLine(Point3d from, Point3d to) =>
-            Fields("line", ("start", Point(from, scale)), ("end", Point(to, scale)));
-        var shape = native switch
+        object EncodeLine(Point3d from, Point3d to, Interval? domain = null) => new
         {
-            Point3d point => EncodePoint(point),
-            Rhino.Geometry.Point point => EncodePoint(point.Location),
-            Line line => EncodeLine(line.From, line.To),
-            LineCurve line => EncodeLine(line.PointAtStart, line.PointAtEnd),
-            Polyline polyline => EncodePolyline(polyline, scale),
-            Curve curve => EncodeCurve(curve, scale),
-            Plane plane => Fields("plane", ("origin", Point(plane.Origin, scale)),
-                ("normal", Vector(plane.ZAxis)), ("direction", Vector(plane.XAxis))),
-            Box box => Fields("box",
-                ("plane", new { origin = Point(box.Plane.Origin, scale), normal = Vector(box.Plane.ZAxis), direction = Vector(box.Plane.XAxis) }),
-                ("x", Interval(box.X, scale)), ("y", Interval(box.Y, scale)), ("z", Interval(box.Z, scale))),
-            Mesh mesh => EncodeMesh(mesh, scale, warn),
-            Brep or Surface => EncodeStep((GeometryBase)native, scale, cadTolerance()),
-            _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY",
-                $"This collection version cannot represent {native?.GetType().Name ?? item.TypeName}."),
+            kind = "line", start = Point(from, scale), end = Point(to, scale),
+            domain = domain.HasValue ? Interval(domain.Value, 1) : null,
         };
-        if (native is Curve source)
-            shape["domain"] = Interval(source.Domain, 1);
-        return shape;
+        using var curveValue = native switch
+        {
+            Arc arc when arc.IsValid => new ArcCurve(arc),
+            Circle circle when circle.IsValid => new ArcCurve(circle),
+            Ellipse ellipse when ellipse.IsValid => ellipse.ToNurbsCurve(),
+            _ => (Curve?)null,
+        };
+        return (curveValue ?? native) switch
+        {
+            Point3d point => EncodePoint(point, scale),
+            Rhino.Geometry.Point point => EncodePoint(point.Location, scale),
+            Line line => EncodeLine(line.From, line.To),
+            LineCurve line => EncodeLine(line.PointAtStart, line.PointAtEnd, line.Domain),
+            Curve curve => EncodeCurve(curve, scale, document, diagnostics, path, index),
+            Polyline polyline => EncodePolyline(polyline, scale),
+            Rectangle3d rectangle when rectangle.IsValid => EncodePolyline(rectangle.ToPolyline(), scale),
+            Plane plane => EncodeFrame(plane, scale, "plane"),
+            Box box => new
+            {
+                kind = "box", plane = EncodeFrame(box.Plane, scale),
+                x = Interval(box.X, scale), y = Interval(box.Y, scale), z = Interval(box.Z, scale),
+            },
+            Mesh mesh => EncodeMesh(mesh, scale, diagnostics, path, index),
+            Arc or Circle or Ellipse or Rectangle3d =>
+                throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not construct a valid curve."),
+            _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY",
+                $"This collection version cannot represent {native?.GetType().Name ?? typeName}.", "kind"),
+        };
     }
 
-    private static Dictionary<string, object?> Fields(string kind, params (string Field, object? Value)[] fields)
+    private static object EncodePoint(Point3d point, double scale) => new { kind = "point", position = Point(point, scale) };
+
+    private static object EncodeFrame(Plane plane, double scale, string? kind = null) => new
     {
-        var shape = new Dictionary<string, object?>(StringComparer.Ordinal) { ["kind"] = kind };
-        foreach (var (field, value) in fields)
-            shape.Add(field, value);
-        return shape;
+        kind, origin = Point(plane.Origin, scale), normal = Vector(plane.ZAxis), direction = Vector(plane.XAxis),
+    };
+
+    private static object EncodeCurve(Curve curve, double scale, RhinoDoc? document,
+        List<CollectionDiagnostic> diagnostics, int[] path, int index)
+    {
+        if (!curve.IsValid)
+            throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not read a valid curve.");
+        var closed = curve.IsClosed;
+        if (HasLinearSpans(curve) && curve.TryGetPolyline(out var points, out var parameters)
+            && points.Count >= 2 && closed == IsClosed(points))
+        {
+            var domain = curve.Domain;
+            var keepDomain = parameters.Length == points.Count && IsUniform(parameters, domain);
+            if (!keepDomain)
+                diagnostics.Add(new("CURVE_REPARAMETERIZED", "Polyline vertices are unchanged and segments use equal parameter intervals.",
+                    path, index, "domain", Warning: true));
+            return EncodePolyline(points, scale, closed, keepDomain ? domain : null);
+        }
+
+        var tolerance = document?.ModelAbsoluteTolerance ?? 0;
+        if (!double.IsFinite(tolerance) || tolerance <= 0)
+            tolerance = DefaultCurveToleranceMetres / scale;
+        var angle = document?.ModelAngleToleranceRadians ?? 0;
+        if (!double.IsFinite(angle) || angle <= 0)
+            angle = Math.PI / 180;
+        using var approximation = curve.ToPolyline(tolerance, angle, 0, 0);
+        if (approximation == null || !approximation.TryGetPolyline(out points)
+            || points.Count < (closed ? 4 : 2)
+            || (closed ? points.First.DistanceTo(points.Last) > tolerance : IsClosed(points)))
+            throw CollectionFormatException.At("CURVE_CONVERSION_FAILED", "Rhino could not approximate the curve while preserving closure.");
+        diagnostics.Add(new("CURVE_APPROXIMATED", $"Rhino approximated the curve as a polyline at {tolerance * scale:G6} m tolerance.",
+            path, index, Warning: true));
+        return EncodePolyline(points, scale, closed);
     }
 
-    private static Dictionary<string, object?> EncodeCurve(Curve curve, double scale)
+    private static bool HasLinearSpans(Curve curve)
     {
-        if (curve is not PolylineCurve && curve is not NurbsCurve { Degree: 1, IsRational: false })
-            throw CollectionFormatException.At("EXACT_CURVE_UNAVAILABLE",
-                $"This version cannot preserve the parameterization of a {curve.GetType().Name} curve.");
-        if (!curve.TryGetPolyline(out var points, out var parameters)
-            || points.Count < 2 || parameters.Length != points.Count
-            || curve.IsClosed != IsClosed(points) || !IsUniform(parameters, curve.Domain))
-            throw CollectionFormatException.At("PARAMETERIZATION_UNSUPPORTED",
-                "The curve's vertex positions and parameterization are not reproducible as a v1 polyline.");
-        return EncodePolyline(points, scale);
+        if (curve is not PolyCurve composite)
+            return curve is LineCurve or PolylineCurve or NurbsCurve { Degree: 1, IsRational: false };
+
+        // Rhino extracts the vertices. Check the segments first because extraction can merge their endpoints.
+        var count = composite.SegmentCount;
+        Point3d end = default;
+        for (var index = 0; index < count; index++)
+        {
+            using var segment = composite.SegmentCurve(index);
+            if (segment == null || !HasLinearSpans(segment) || (index > 0 && segment.PointAtStart != end))
+                return false;
+            end = segment.PointAtEnd;
+        }
+        return count > 0 && (!composite.IsClosed || composite.PointAtStart == end);
     }
 
-    private static Dictionary<string, object?> EncodePolyline(Polyline line, double scale)
+    private static object EncodePolyline(Polyline line, double scale, bool? isClosed = null, Interval? domain = null)
     {
-        var closed = IsClosed(line);
+        var closed = isClosed ?? IsClosed(line);
         var points = line.Take(line.Count - (closed ? 1 : 0)).Select(point => Point(point, scale)).ToArray();
-        return Fields("polyline", ("points", points), ("closed", closed));
+        return new { kind = "polyline", points, closed, domain = domain.HasValue ? Interval(domain.Value, 1) : null };
     }
 
     private static bool IsClosed(Polyline points) => points.Count > 2 && points.First == points.Last;
 
     private static bool IsUniform(double[] parameters, Interval domain)
     {
-        if (parameters.Length < 2 || !double.IsFinite(domain.Length) || domain.Length <= 0)
+        var length = domain.Length;
+        if (parameters.Length < 2 || !double.IsFinite(length) || length <= 0)
             return false;
         for (var i = 0; i < parameters.Length; i++)
         {
-            var offset = (parameters[i] - domain.T0) / domain.Length;
+            var offset = (parameters[i] - domain.T0) / length;
             if (!double.IsFinite(offset) || Math.Abs(offset - (double)i / (parameters.Length - 1)) > ParameterTolerance)
                 return false;
         }
         return true;
     }
 
-    private static Dictionary<string, object?> EncodeMesh(Mesh original, double scale, Action<string, string> warn)
+    private static object EncodeMesh(Mesh original, double scale,
+        List<CollectionDiagnostic> diagnostics, int[] path, int index)
     {
         using var copy = original.Faces.QuadCount == 0 ? null : original.DuplicateMesh();
         var mesh = copy ?? original;
@@ -205,17 +360,21 @@ internal static class GeometryCollectionConverter
         {
             if (!mesh.Faces.ConvertQuadsToTriangles())
                 throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not triangulate the mesh.");
-            warn("MESH_TRIANGULATED", "Rhino split quad faces into triangles.");
+            diagnostics.Add(new("MESH_TRIANGULATED", "Rhino split quad faces into triangles.", path, index, Warning: true));
         }
         if (original.Ngons.Count != 0 || original.VertexColors.Count != 0 || original.Normals.Count != 0
             || original.TextureCoordinates.Count != 0)
-            warn("MESH_ATTRIBUTES_OMITTED", "The collection keeps triangle geometry only. Ngon groups and vertex attributes are not sent.");
-        return Fields("triangle-mesh",
-            ("positions", Enumerable.Range(0, mesh.Vertices.Count).Select(index => Point(mesh.Vertices.Point3dAt(index), scale)).ToArray()),
-            ("triangles", mesh.Faces.Select(face => new[] { face.A, face.B, face.C }).ToArray()));
+            diagnostics.Add(new("MESH_ATTRIBUTES_OMITTED",
+                "The collection keeps triangle geometry only. Ngon groups and vertex attributes are not sent.", path, index, Warning: true));
+        return new
+        {
+            kind = "triangle-mesh",
+            positions = Enumerable.Range(0, mesh.Vertices.Count).Select(vertex => Point(mesh.Vertices.Point3dAt(vertex), scale)).ToArray(),
+            triangles = mesh.Faces.Select(face => new[] { face.A, face.B, face.C }).ToArray(),
+        };
     }
 
-    private static IGH_Goo DecodeItem(JsonElement item, double scale, Func<double> cadTolerance)
+    private static IGH_Goo DecodeItem(JsonElement item, double scale, RhinoDoc? document, ref double? toleranceMetres)
     {
         Point3d Position(string field) => Point(item.GetProperty(field), scale);
         Interval Section(string field) => Interval(item.GetProperty(field), scale);
@@ -228,7 +387,7 @@ internal static class GeometryCollectionConverter
             "box" => new GH_Box(new Box(ReadPlane(item.GetProperty("plane"), scale), Section("x"), Section("y"), Section("z"))),
             "triangle-mesh" => DecodeMesh(item, scale),
             "brep-step" => new GH_Brep(RhinoStepGeometry.Decode(item.GetProperty("shapeType").GetString()!,
-                item.GetProperty("step").GetString()!, scale, cadTolerance())),
+                item.GetProperty("step").GetString()!, scale, toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document))),
             _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "This collection version cannot be unpacked."),
         };
     }
@@ -271,12 +430,6 @@ internal static class GeometryCollectionConverter
             curve.Dispose();
             throw;
         }
-    }
-
-    private static Dictionary<string, object?> EncodeStep(GeometryBase geometry, double scale, double tolerance)
-    {
-        var (shapeType, text) = RhinoStepGeometry.Encode(geometry, scale, tolerance);
-        return Fields("brep-step", ("shapeType", shapeType), ("step", text));
     }
 
     private static Plane ReadPlane(JsonElement item, double scale)

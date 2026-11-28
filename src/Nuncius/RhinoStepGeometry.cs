@@ -34,8 +34,8 @@ internal static class StepText
     internal static string SanitizeExport(string value)
     {
         var headerEnd = value.IndexOf("ENDSEC;", StringComparison.OrdinalIgnoreCase);
-        if (!IsPart21(value) || headerEnd is < 0 or > 16384)
-            throw CollectionFormatException.At("INVALID_STEP", "Rhino did not write a valid STEP Part 21 header.", "step");
+        if (headerEnd is < 0 or > 16384)
+            throw CollectionFormatException.At("INVALID_STEP", "Rhino did not write a complete STEP header.", "step");
 
         // Strip export location and user metadata without touching STEP geometry.
         var header = value[..headerEnd];
@@ -57,12 +57,29 @@ internal static class RhinoStepGeometry
 {
     private const double MinimumToleranceMetres = 1e-6;
 
-    internal static (string ShapeType, string Text) Encode(GeometryBase input, double metresPerUnit, double toleranceMetres)
+    internal static (string ShapeType, string Text)[] Encode(
+        GeometryBase input, Transform? placement, double metresPerUnit, double toleranceMetres)
     {
-        using var copy = input is Brep && metresPerUnit == 1 ? null : DuplicateBrep(input);
+        using var copy = input is Brep && placement == null && metresPerUnit == 1 ? null : DuplicateBrep(input);
         var shape = copy ?? (Brep)input;
+        if (placement is { } transform && !shape.Transform(transform))
+            throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "Rhino could not place a block BRep.");
         Scale(shape, metresPerUnit);
         var type = ShapeType(shape);
+        var parts = shape.GetConnectedComponents();
+        try
+        {
+            return parts.Length == 0 ? new[] { Write(shape, type, toleranceMetres) }
+                : parts.Select(part => Write(part, ShapeType(part), toleranceMetres)).ToArray();
+        }
+        finally
+        {
+            foreach (var part in parts) part.Dispose();
+        }
+    }
+
+    private static (string ShapeType, string Text) Write(Brep shape, string type, double toleranceMetres)
+    {
         return InTemporaryModel(toleranceMetres, (document, path) =>
         {
             if (document.Objects.AddBrep(shape) == Guid.Empty ||
@@ -102,6 +119,10 @@ internal static class RhinoStepGeometry
                 Scale(shape, sourceMetres * targetUnitsPerMetre);
                 if (ShapeType(shape) != expectedType)
                     throw CollectionFormatException.At("INVALID_STEP", "The imported shape does not match its face, shell or solid declaration.", "shapeType");
+                var parts = shape.GetConnectedComponents();
+                foreach (var part in parts) part.Dispose();
+                if (parts.Length != 0)
+                    throw CollectionFormatException.At("INVALID_STEP", "Each STEP item must contain one connected shape.", "step");
                 return shape;
             }
             catch
@@ -130,6 +151,7 @@ internal static class RhinoStepGeometry
         BrepFace face => face.DuplicateFace(false),
         Extrusion extrusion => extrusion.ToBrep(false),
         Surface surface => surface.ToBrep(),
+        SubD subd => subd.ToBrep(),
         _ => null,
     }) ?? throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "This object cannot be exchanged as a STEP face, shell or solid.");
 
@@ -137,12 +159,6 @@ internal static class RhinoStepGeometry
     {
         if (!geometry.IsValid || !geometry.IsManifold || geometry.Faces.Count == 0)
             throw CollectionFormatException.At("INVALID_GEOMETRY", "STEP exchange needs a valid manifold Brep.");
-        var disjoint = geometry.GetConnectedComponents();
-        foreach (var component in disjoint)
-            component.Dispose();
-        if (disjoint.Length != 0)
-            throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "Separate disconnected CAD shapes into different inputs.");
-
         return geometry.IsSolid ? "solid" : geometry.Faces.Count == 1 ? "face" : "shell";
     }
 
