@@ -11,6 +11,12 @@ namespace Torquetum.Nuncius;
 internal sealed record CollectionDiagnostic(string? Code, string? Message, int[]? Path = null,
     int? ItemIndex = null, string? Field = null, string? Reason = null)
 {
+    // Prefix the field with the member path while keeping the outer branch and item index.
+    internal CollectionDiagnostic Within(string? prefix) => prefix == null ? this : this with
+    {
+        Field = Field == null ? prefix : $"{prefix}/{Field}",
+    };
+
     public override string ToString() => Describe($"{Code}: {Message}");
 
     internal string Describe(string message) =>
@@ -38,6 +44,8 @@ public sealed class GeometryCollection
     private const double MinimumPlaneAxis = 1e-9;
     private static readonly JsonSerializerOptions SnapshotOptions = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static readonly JsonElement Contract = ReadContract();
+    // Read the same nesting limit that Torquetum advertises through the API.
+    private static readonly int MaxGroupDepth = Contract.GetProperty("x-tor-max-group-depth").GetInt32();
     private static readonly JsonElement CollectionProperties = Contract.GetProperty("properties");
     private static readonly JsonElement Definitions = Contract.GetProperty("$defs");
     private static readonly string SchemaVersion = CollectionProperties.GetProperty("schemaVersion").GetProperty("const").GetString()!;
@@ -68,7 +76,7 @@ public sealed class GeometryCollection
     {
         CollectionFields.Check(payload);
 
-        // A slot can be null. Count it for tree layout and exclude it from the geometry total.
+        // Nulls count as slots. A group counts as one geometry in its branch, regardless of its member count.
         var source = payload.GetProperty("branches");
         var entries = Elements(source, "branches");
         var branches = new List<(int[] Path, JsonElement Value)>(source.GetArrayLength());
@@ -125,7 +133,7 @@ public sealed class GeometryCollection
         new { schemaVersion = SchemaVersion, units = "m", space = "project", branches }, SnapshotOptions);
 
     // The embedded schema governs fields. These checks enforce geometry invariants across fields.
-    private static void CheckItem(JsonElement item)
+    private static void CheckItem(JsonElement item, int depth = 0)
     {
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("kind", out var value))
             throw Invalid("Expected a geometry object with a kind.", "kind");
@@ -158,6 +166,20 @@ public sealed class GeometryCollection
             case "triangle-mesh":
                 CheckMesh(item);
                 break;
+            case "group":
+                CheckGroupDepth(depth);
+                // Validate each member as geometry. The branch reader handles null slots.
+                var index = 0;
+                foreach (var member in Elements(item.GetProperty("members"), "members", 1))
+                {
+                    try { CheckItem(member, depth + 1); }
+                    catch (CollectionFormatException error)
+                    {
+                        throw new CollectionFormatException(error.Diagnostic.Within($"members/{index}"));
+                    }
+                    index++;
+                }
+                break;
             case "brep-step":
                 if (!StepText.IsPart21(Text(item.GetProperty("step"), "step")))
                     throw CollectionFormatException.At("INVALID_STEP", "Expected a bounded STEP Part 21 document.", "step");
@@ -167,6 +189,13 @@ public sealed class GeometryCollection
         }
         if (item.TryGetProperty("domain", out var domain))
             Interval(domain, "domain");
+    }
+
+    // Build and JSON validation both count enclosing groups, starting at zero for a branch item.
+    internal static void CheckGroupDepth(int depth)
+    {
+        if (depth >= MaxGroupDepth)
+            throw CollectionFormatException.At("CONTENT_TOO_LARGE", "The group exceeds the collection's nesting limit.", "members");
     }
 
     private static void CheckPolyline(JsonElement item)

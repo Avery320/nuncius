@@ -89,6 +89,7 @@ Build 與 Unpack 可離線操作，會讀取 Grasshopper 定義所關聯的 Rhin
 | 矩形、折線、可提取精確頂點的直線組合 | `polyline` | 保留頂點與閉合狀態。原本線段參數等分時也保留原參數範圍。 |
 | 圓、圓弧、橢圓、其他曲線 | `polyline` | Rhino 依來源文件的距離與角度容差取樣，還原為開放或閉合折線。無來源文件時以 0.1 mm 和 1° 為預設。 |
 | Mesh | `triangle-mesh` | 三角 Mesh。Rhino 將四邊面三角化，交換格式保留頂點位置與三角面索引。 |
+| Grasshopper Group | `group` | 原生 Group。保留群組所在的分支與項目位置、成員順序和巢狀群組。可用 Grasshopper 的 Ungroup 拆開。 |
 | Surface、Extrusion、BRep、SubD | `brep-step` | Rhino BRep。SubD 先由 Rhino 轉為 BRep。不連通的 BRep 拆為獨立的面、殼或實體。 |
 | 點雲 | `point` | 依來源點雲的順序傳送各點的位置。 |
 | Rhino 圖塊 | 依成員幾何而定 | 套用圖塊和巢狀圖塊的變換後，還原展開的幾何。圖塊定義須存在於關聯的 Rhino 文件。 |
@@ -106,7 +107,7 @@ nunc_rhino_resources="/Applications/Rhino 8.app/Contents/Frameworks/RhCore.frame
   src/Nuncius/bin/Release/net7.0/Nuncius.gha tor-api/fixtures/geometry-collection-basic.json
 ```
 
-驗收程式會從同目錄讀取 `geometry-collection.json`，檢查 V0.0 格式、資料樹、單位往返和 STEP。驗收 HTTP 時，將 ID 皆為 `fixture` 的 Geometry Input 與 Geometry Output 相連，執行指令時帶上 `--exchange` 並貼上獨立 Project 的配對碼。每次程式提示後，在 Asterism 依序按 **Read → Send**，再回到終端機按 Enter。驗收會檢查同 ID 更新為 1493 mm 與混合 STEP 形狀的讀回結果。
+驗收程式會從同目錄讀取混合 STEP 與巢狀 Group 樣本，檢查 V0.0 格式、資料樹、單位往返和 Group 轉換。驗收 HTTP 時，將 ID 皆為 `fixture` 的 Geometry Input 與 Geometry Output 相連，執行指令時帶上 `--exchange` 並貼上獨立 Project 的配對碼。每次程式提示後，在 Asterism 依序按 **Read → Send**，再回到終端機按 Enter。驗收會檢查同 ID 更新為 1493 mm 與混合 STEP 形狀的讀回結果。
 
 ## 授權
 

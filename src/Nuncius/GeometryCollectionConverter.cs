@@ -16,8 +16,9 @@ internal static class GeometryCollectionConverter
     private const double ParameterTolerance = 1e-10;
     private const double DefaultCurveToleranceMetres = 0.0001;
 
+    // Deferred STEP exports retain the destination slot and the source branch, item and member path.
     private sealed record StepItem(GeometryBase Shape, Transform? Placement,
-        object?[] Slots, int Slot, int[] Path, int SourceIndex);
+        object?[] Slots, int Slot, int[] Path, int SourceIndex, string? MemberField);
 
     // Both directions use the document scale. The Collection itself always uses metres.
     internal static double MetresPerUnit(UnitSystem? units)
@@ -49,11 +50,7 @@ internal static class GeometryCollectionConverter
                 if (item == null) continue;
                 try
                 {
-                    var value = item is GH_ObjectWrapper wrapper ? wrapper.Value : item.ScriptVariable();
-                    if (value is IGH_Goo wrapped)
-                        value = wrapped.ScriptVariable();
-                    Prepare(value is RhinoObject reference ? reference.Geometry : value,
-                        item.TypeName, null, slots, index, path, index);
+                    Prepare(SourceGeometry(item), item.TypeName, null, slots, index, path, index);
                 }
                 catch (CollectionFormatException error)
                 {
@@ -67,7 +64,7 @@ internal static class GeometryCollectionConverter
 
         // Export CAD only after the rest of the tree has passed conversion.
         double? toleranceMetres = null;
-        foreach (var (shape, placement, slots, slot, path, index) in cad)
+        foreach (var (shape, placement, slots, slot, path, index, memberField) in cad)
         {
             try
             {
@@ -77,7 +74,7 @@ internal static class GeometryCollectionConverter
             }
             catch (CollectionFormatException error)
             {
-                diagnostics.Add(error.Diagnostic with { Path = path, ItemIndex = index });
+                diagnostics.Add(error.Diagnostic.Within(memberField) with { Path = path, ItemIndex = index });
                 return null;
             }
         }
@@ -105,11 +102,39 @@ internal static class GeometryCollectionConverter
             return null;
         }
 
+        // Branch items and group members use the same converters.
+        // The destination can be inside a group while the source branch and item index stay fixed.
         void Prepare(object? value, string? typeName, Transform? placement,
-            object?[] slots, int slot, int[] path, int index)
+            object?[] slots, int slot, int[] path, int index, int depth = 0, string? memberField = null)
         {
             switch (value)
             {
+                case GH_GeometryGroup group:
+                {
+                    GeometryCollection.CheckGroupDepth(depth);
+                    var contents = new object?[group.Objects.Count];
+                    if (contents.Length == 0)
+                        throw CollectionFormatException.At("INVALID_GEOMETRY", "A group requires at least one geometry member.", "members");
+                    // Deferred exports carry the full member path. Immediate failures add one segment as they unwind.
+                    for (var child = 0; child < contents.Length; child++)
+                    {
+                        var field = $"members/{child}";
+                        try
+                        {
+                            var member = group.Objects[child] ?? throw CollectionFormatException.At(
+                                "INVALID_GEOMETRY", "A group member must be geometry.");
+                            Prepare(SourceGeometry(member), member.TypeName, placement, contents, child, path, index,
+                                depth + 1, memberField == null ? field : $"{memberField}/{field}");
+                        }
+                        catch (CollectionFormatException error)
+                        {
+                            throw new CollectionFormatException(error.Diagnostic.Within(field));
+                        }
+                    }
+                    // Enumerate members during serialization, after deferred STEP exports fill their slots.
+                    slots[slot] = new { kind = "group", members = Flatten(contents) };
+                    return;
+                }
                 case InstanceReferenceGeometry instance:
                 {
                     var id = instance.ParentIdefId;
@@ -130,7 +155,7 @@ internal static class GeometryCollectionConverter
                         Transform? memberPlacement = world.IsIdentity ? null : world;
                         var contents = new object?[members.Length];
                         for (var child = 0; child < contents.Length; child++)
-                            Prepare(members[child].Geometry, "block member", memberPlacement, contents, child, path, index);
+                            Prepare(members[child].Geometry, "block member", memberPlacement, contents, child, path, index, depth, memberField);
                         slots[slot] = contents;
                         return;
                     }
@@ -146,7 +171,7 @@ internal static class GeometryCollectionConverter
                     return;
                 }
                 case Brep or Surface or SubD:
-                    cad.Add(new((GeometryBase)value, placement, slots, slot, path, index));
+                    cad.Add(new((GeometryBase)value, placement, slots, slot, path, index, memberField));
                     return;
             }
 
@@ -160,7 +185,23 @@ internal static class GeometryCollectionConverter
         }
     }
 
-    // Expansion arrays contribute more items to the same branch. Null slots keep their position.
+    private static object? SourceGeometry(IGH_Goo item)
+    {
+        // Preserve native groups here, including groups wrapped in a generic parameter.
+        // ScriptVariable exposes a group's members as a list and drops the group wrapper.
+        var value = item switch
+        {
+            GH_GeometryGroup => item,
+            GH_ObjectWrapper wrapper => wrapper.Value,
+            _ => item.ScriptVariable(),
+        };
+        if (value is IGH_Goo wrapped && value is not GH_GeometryGroup)
+            value = wrapped.ScriptVariable();
+        return value is RhinoObject reference ? reference.Geometry : value;
+    }
+
+    // Expand arrays from blocks, point clouds and split BReps into the surrounding list.
+    // Group objects and null slots each occupy one entry.
     private static IEnumerable<object?> Flatten(object?[] slots)
     {
         foreach (var slot in slots)
@@ -204,12 +245,22 @@ internal static class GeometryCollectionConverter
         // The conversion is atomic. Release native objects from the discarded result.
         foreach (var branch in geometry.Branches)
         foreach (var item in branch)
-        {
-            if (item is GH_Curve curve) curve.Value.Dispose();
-            if (item is GH_Mesh mesh) mesh.Value.Dispose();
-            if (item is GH_Brep brep) brep.Value.Dispose();
-        }
+            DisposeGeometry(item);
         return null;
+    }
+
+    // Walk decoded groups to release the native geometry created for their members.
+    private static void DisposeGeometry(IGH_Goo? item)
+    {
+        switch (item)
+        {
+            case GH_GeometryGroup group:
+                foreach (var member in group.Objects) DisposeGeometry(member);
+                break;
+            case GH_Curve curve: curve.Value.Dispose(); break;
+            case GH_Mesh mesh: mesh.Value.Dispose(); break;
+            case GH_Brep brep: brep.Value.Dispose(); break;
+        }
     }
 
     private static object EncodeItem(object? native, string? typeName, double scale, RhinoDoc? document)
@@ -340,7 +391,7 @@ internal static class GeometryCollectionConverter
         };
     }
 
-    private static IGH_Goo DecodeItem(JsonElement item, double scale, RhinoDoc? document, ref double? toleranceMetres)
+    private static IGH_GeometricGoo DecodeItem(JsonElement item, double scale, RhinoDoc? document, ref double? toleranceMetres)
     {
         Point3d Position(string field) => Point(item.GetProperty(field), scale);
         Interval Section(string field) => Interval(item.GetProperty(field), scale);
@@ -352,13 +403,35 @@ internal static class GeometryCollectionConverter
             "plane" => new GH_Plane(ReadPlane(item, scale)),
             "box" => new GH_Box(new Box(ReadPlane(item.GetProperty("plane"), scale), Section("x"), Section("y"), Section("z"))),
             "triangle-mesh" => DecodeMesh(item, scale),
+            "group" => DecodeGroup(item, scale, document, ref toleranceMetres),
             "brep-step" => new GH_Brep(RhinoStepGeometry.Decode(item.GetProperty("shapeType").GetString()!,
                 item.GetProperty("step").GetString()!, scale, toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document))),
             _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "This collection version cannot be unpacked."),
         };
     }
 
-    private static IGH_Goo DecodeLine(Line line, JsonElement item)
+    // Recreate the native Group so Grasshopper's Ungroup can recover its ordered direct members.
+    private static GH_GeometryGroup DecodeGroup(JsonElement item, double scale, RhinoDoc? document, ref double? toleranceMetres)
+    {
+        var group = new GH_GeometryGroup();
+        try
+        {
+            // Members use the same document scale and cached STEP tolerance as the surrounding tree.
+            foreach (var member in item.GetProperty("members").EnumerateArray())
+                group.Objects.Add(DecodeItem(member, scale, document, ref toleranceMetres));
+            return group;
+        }
+        catch (Exception error)
+        {
+            // The decoder still owns the partial group. Its member count gives the failing index.
+            DisposeGeometry(group);
+            if (error is CollectionFormatException conversion)
+                throw new CollectionFormatException(conversion.Diagnostic.Within($"members/{group.Objects.Count}"));
+            throw;
+        }
+    }
+
+    private static IGH_GeometricGoo DecodeLine(Line line, JsonElement item)
     {
         if (line.From == line.To)
             throw CollectionFormatException.At("PRECISION_LOSS", "Unit conversion made the line's endpoints coincide.");

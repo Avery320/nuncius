@@ -24,9 +24,10 @@ internal static class NuncChecks
     internal static async Task Run(string fixturePath, bool exchange)
     {
         var basic = File.ReadAllText(fixturePath);
-        var cadPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(fixturePath))!, "geometry-collection.json");
-        var cad = File.ReadAllText(cadPath);
+        var fixtures = Path.GetDirectoryName(Path.GetFullPath(fixturePath))!;
+        var cad = File.ReadAllText(Path.Combine(fixtures, "geometry-collection.json"));
         CheckGeometry(basic, cad);
+        CheckGroup(Parse(File.ReadAllText(Path.Combine(fixtures, "geometry-collection-group.json"))));
         if (exchange)
             await CheckExchange(Parse(basic), JsonNode.Parse(cad)!, Console.ReadLine() ?? "");
     }
@@ -100,6 +101,30 @@ internal static class NuncChecks
             catch (CollectionFormatException error) when (error.Diagnostic.Field == field) { return; }
             throw new InvalidOperationException($"The collection with invalid {field} was accepted.");
         }
+    }
+
+    // Use the shared fixture to exercise native groups and tree slots with a millimetre document scale.
+    static void CheckGroup(GeometryCollection collection)
+    {
+        var metresPerMillimetre = GeometryCollectionConverter.MetresPerUnit(UnitSystem.Millimeters);
+        var diagnostics = new List<CollectionDiagnostic>();
+        var tree = GeometryCollectionConverter.Unpack(collection, 1 / metresPerMillimetre, diagnostics, null);
+        var outer = tree?.Branches[0][0] as GH_GeometryGroup ?? throw new InvalidOperationException("Expected a native group.");
+        var inner = outer.Objects[1] as GH_GeometryGroup ?? throw new InvalidOperationException("Expected a nested group.");
+        Check(tree!.Branches[0].Count == 3 && tree.Branches[0][1] == null && tree.Branches[1].Count == 0
+            && outer.Objects[0] is GH_Point point && Math.Abs(point.Value.X - 1493) < 1e-9
+            && inner.Objects[0] is GH_Line && inner.Objects[1] is GH_Mesh, "group type, units, member order and tree slots");
+        var roundTrip = GeometryCollectionConverter.Build(tree, metresPerMillimetre, diagnostics, null);
+        var items = roundTrip?.Payload.GetProperty("branches")[0].GetProperty("items");
+        Check(diagnostics.Count == 0 && items is { } result && result.GetArrayLength() == 3
+            && result[0].GetProperty("members")[1].GetProperty("members")[1].GetProperty("kind").GetString() == "triangle-mesh"
+            && result[1].ValueKind == JsonValueKind.Null, "native Grasshopper group builds as one nested collection item");
+        // Inject an invalid member so the diagnostic must retain both the tree slot and the inner path.
+        inner.Objects.Add(null!);
+        Check(GeometryCollectionConverter.Build(tree, metresPerMillimetre, diagnostics, null) == null
+            && diagnostics.Single() is { ItemIndex: 0, Field: "members/1/members/2", Path: { } path }
+            && path.SequenceEqual(new[] { 2, 0 }), "group conversion failure retains the member location");
+        Console.WriteLine("PASS native Grasshopper groups, nested members and member diagnostics.");
     }
 
     static async Task CheckExchange(GeometryCollection basic, JsonNode cad, string invite)
