@@ -57,8 +57,9 @@ public sealed class GeometryCollection
             shape => shape.GetProperty("properties").GetProperty("kind").GetProperty("const").GetString()!,
             ObjectFields.Read, StringComparer.Ordinal);
 
-    private GeometryCollection(JsonElement payload, int branchCount, int count, int geometryCount)
+    private GeometryCollection(ReadOnlyMemory<byte> utf8, JsonElement payload, int branchCount, int count, int geometryCount)
     {
+        Utf8 = utf8;
         Payload = payload;
         BranchCount = branchCount;
         SlotCount = count;
@@ -66,14 +67,19 @@ public sealed class GeometryCollection
     }
 
     public JsonElement Payload { get; }
+    internal ReadOnlyMemory<byte> Utf8 { get; }
     public int BranchCount { get; }
     public int SlotCount { get; }
     public int GeometryCount { get; }
 
     public override string ToString() => $"{BranchCount} branches, {SlotCount} slots, {GeometryCount} geometries";
 
-    internal static GeometryCollection FromOwnedPayload(JsonElement payload)
+    internal static GeometryCollection FromUtf8(ReadOnlyMemory<byte> utf8)
     {
+        if (utf8.Length > MaxExchangeBytes)
+            throw CollectionFormatException.At("CONTENT_TOO_LARGE", "The collection exceeds the transfer limit.");
+        // Keep the same immutable bytes for HTTP and for the JSON document's backing memory.
+        var payload = JsonDocument.Parse(utf8).RootElement;
         CollectionFields.Check(payload);
 
         // Nulls count as slots. A group counts as one geometry in its branch, regardless of its member count.
@@ -116,20 +122,22 @@ public sealed class GeometryCollection
 
         if (outOfOrder)
         {
-            // Preserve the original payload when its paths are already in Grasshopper order.
+            // Rebuild the UTF-8 snapshot only when the branch order needs normalization.
             branches.Sort((left, right) => left.Path.AsSpan().SequenceCompareTo(right.Path));
             for (var index = 1; index < branches.Count; index++)
                 if (branches[index - 1].Path.AsSpan().SequenceEqual(branches[index].Path))
                     throw DuplicatePath(branches[index].Path);
-            payload = Snapshot(branches.Select(branch => branch.Value));
+            utf8 = Snapshot(branches.Select(branch => branch.Value));
+            payload = JsonDocument.Parse(utf8).RootElement;
         }
-        return new GeometryCollection(payload, branches.Count, slots, geometryCount);
+        return new GeometryCollection(utf8, payload, branches.Count, slots, geometryCount);
     }
 
     private static CollectionFormatException DuplicatePath(int[] path) =>
         new(new("INVALID_COLLECTION", "Duplicate branch path.", path, Field: "path"));
 
-    internal static JsonElement Snapshot<T>(IEnumerable<T> branches) => JsonSerializer.SerializeToElement(
+    // The encoded snapshot can be shared by validation, sending and retries.
+    internal static byte[] Snapshot<T>(IEnumerable<T> branches) => JsonSerializer.SerializeToUtf8Bytes(
         new { schemaVersion = SchemaVersion, units = "m", space = "project", branches }, SnapshotOptions);
 
     // The embedded schema governs fields. These checks enforce geometry invariants across fields.

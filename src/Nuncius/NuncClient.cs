@@ -127,12 +127,12 @@ internal static partial class NuncClient
     }
 
     private static async Task<HttpResponseMessage> SendForStatusAsync(
-        HttpRequestMessage request, HttpStatusCode expected, CancellationToken cancellation)
+        HttpRequestMessage request, HttpStatusCode expected, CancellationToken cancellation, HttpStatusCode? alsoAccept = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
         var response = await Http.SendAsync(request, deadline.Token).ConfigureAwait(false);
-        if (response.StatusCode == expected)
+        if (response.StatusCode == expected || response.StatusCode == alsoAccept)
             return response;
 
         // The caller owns a successful response. Dispose rejected responses here.
@@ -152,20 +152,18 @@ internal static partial class NuncClient
     {
         var message = ErrorMessage(error?.Code, error?.Message);
         return new NuncConnectionException(error?.Describe(message) ?? message,
-            pairingRequired: status == HttpStatusCode.Unauthorized);
+            pairingRequired: status == HttpStatusCode.Unauthorized,
+            code: error?.Code);
     }
 
     internal static string ErrorMessage(string? code, string? serverMessage = null) => code switch
     {
         "INVITE_INVALID" => "The invitation is unavailable. Copy a new invitation from Torquetum.",
         "PAIRING_REQUIRED" => "Pair with the project again.",
-        "PORT_NOT_FOUND" => "Check the ID on the matching Asterism node.",
-        "STALE_REVISION" => "The Asterism input has changed. Use Send again for its current version.",
         _ when serverMessage is { Length: > 0 and <= 1024 } && !string.IsNullOrWhiteSpace(serverMessage) => serverMessage,
         "PROJECT_BUSY" => "The Torquetum project is busy. Try again when it is ready.",
         "READ_ONLY" => "This project currently accepts only read access.",
         "PROJECT_SYNC_PENDING" => "Wait for the Torquetum project to finish synchronizing.",
-        "PRECONDITION_REQUIRED" => "The Asterism input has no current version. Check its ID and try Send again.",
         "CONTENT_TOO_LARGE" => "The collection exceeds the Torquetum transfer limit.",
         _ => "Torquetum rejected the request.",
     };
@@ -267,11 +265,16 @@ internal static partial class NuncClient
 
 internal sealed class NuncConnectionException : Exception
 {
-    public NuncConnectionException(string message, bool pairingRequired = false) : base(message)
+    public NuncConnectionException(string message, bool pairingRequired = false, string? code = null,
+        ProjectAccess? unconfirmedAccess = null) : base(message)
     {
         PairingRequired = pairingRequired;
+        Code = code;
+        UnconfirmedAccess = unconfirmedAccess;
     }
 
     // Authorization failures invalidate the current session when reported to the canvas.
     public bool PairingRequired { get; }
+    public string? Code { get; }
+    public ProjectAccess? UnconfirmedAccess { get; }
 }

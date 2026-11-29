@@ -81,7 +81,7 @@ internal static class GeometryCollectionConverter
 
         try
         {
-            return GeometryCollection.FromOwnedPayload(GeometryCollection.Snapshot(branches.Select(branch => new
+            return GeometryCollection.FromUtf8(GeometryCollection.Snapshot(branches.Select(branch => new
             {
                 path = branch.Path,
                 items = Flatten(branch.Slots),

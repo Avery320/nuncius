@@ -3,13 +3,15 @@ using Grasshopper.Kernel;
 
 namespace Torquetum.Nuncius;
 
-/// <summary>Reads the last published Asterism output snapshot when the user presses Read.</summary>
+/// <summary>Adopts a pending Collection before acknowledging its publication.</summary>
 public sealed class ReadGeometry : NuncAsyncComponent
 {
     private sealed record Input(ProjectSession Project, string Id);
 
     private Input? _input;
     private GeometryCollection? _result;
+    // Keep the revision for a separate acknowledgement retry after the Collection has been adopted.
+    private GeometryDelivery? _confirmation;
 
     public ReadGeometry()
         : base("Read Geometry", "Read Geometry", "Read a Geometry Collection from an Asterism output on demand.", "Exchange") { }
@@ -43,13 +45,23 @@ public sealed class ReadGeometry : NuncAsyncComponent
             CancelRequest();
             _input = next;
             _result = null;
+            _confirmation = null;
         }
         if (ButtonPressed(data, 2) && !IsPending && next is { } input && CanUseProject(document, input.Project))
         {
-            var documentId = document.RuntimeID;
-            StartRequest(document, input.Project,
-                cancellation => NuncClient.ReadGeometryAsync(input.Project, documentId, input.Id, cancellation),
-                result => _result = result);
+            if (_confirmation is { } previous) Confirm(document, input.Project, previous);
+            else
+            {
+                var documentId = document.RuntimeID;
+                StartRequest(document, input.Project,
+                    cancellation => NuncClient.ReadGeometryAsync(input.Project, documentId, input.Id, cancellation),
+                    delivery =>
+                    {
+                        // Own the Collection locally before the Project can release its pending copy.
+                        _result = delivery.Collection;
+                        Confirm(document, input.Project, delivery);
+                    });
+            }
         }
         if (_result is { } result)
             data.SetData(0, new NuncCollection(result));
@@ -62,9 +74,21 @@ public sealed class ReadGeometry : NuncAsyncComponent
         ReportStatus(data, 1, error ?? status, error);
     }
 
+    private void Confirm(GH_Document document, ProjectSession project, GeometryDelivery delivery)
+    {
+        _confirmation = delivery;
+        // An acknowledgement failure belongs to this delivery. Keep the shared connection and local result available.
+        StartRequest(document, null, async cancellation =>
+        {
+            await NuncClient.AcknowledgeAsync(project, document.RuntimeID, delivery, cancellation).ConfigureAwait(false);
+            return true;
+        }, _ => _confirmation = null);
+    }
+
     protected override void ResetState()
     {
         _input = null;
         _result = null;
+        _confirmation = null;
     }
 }

@@ -33,7 +33,8 @@ public sealed class NuncCollection : GH_Goo<GeometryCollection?>
             return true;
         try
         {
-            Value = GeometryCollection.FromOwnedPayload(JsonSerializer.Deserialize<JsonElement>(reader.GetString("Collection")));
+            // Restore the collection through the same validation used for a network delivery.
+            Value = GeometryCollection.FromUtf8(System.Text.Encoding.UTF8.GetBytes(reader.GetString("Collection")));
             return true;
         }
         catch (Exception error) when (error is JsonException or CollectionFormatException)

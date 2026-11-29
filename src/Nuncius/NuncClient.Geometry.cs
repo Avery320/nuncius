@@ -9,64 +9,57 @@ using System.Threading.Tasks;
 
 namespace Torquetum.Nuncius;
 
-// Geometry exchange sends one collection per input revision and reads published output snapshots.
+/// <summary>A validated Collection and the exact publication that owns it.</summary>
+internal sealed record GeometryDelivery(GeometryCollection Collection, string Route, EntityTagHeaderValue Revision);
+
 internal static partial class NuncClient
 {
     private const string AsterismRoute = ApiPrefix + "/asterism";
 
-    private sealed record PortDescription(string Id, string Direction, string? ETag);
-    private sealed record PortDirectory(PortDescription[] Items);
     private sealed record ReceiptResponse(Guid RequestId, string State, ReceiptResult? Result);
-    private sealed record ReceiptResult(int HttpStatus, string? Id, string? ETag, CollectionDiagnostic? Error);
+    private sealed record ReceiptResult(int HttpStatus, string? Id, CollectionDiagnostic? Error);
 
-    internal static async Task SendGeometryAsync(ProjectSession project, ulong documentId, string portId,
-        GeometryCollection collection, CancellationToken cancellation)
+    internal static async Task SendGeometryAsync(ProjectSession project, ulong documentId, string id,
+        GeometryCollection collection, Guid requestId, ProjectAccess? previousAccess, CancellationToken cancellation)
     {
-        var route = PortRoute("inputs", portId);
+        var route = ExchangeRoute("inputs", id);
         if (collection.GeometryCount == 0)
             throw new NuncConnectionException("Connect a collection that contains geometry.");
 
-        // Use the input's current strong ETag to prevent overwriting a newer revision.
         var access = await project.AccessAsync(documentId, cancellation).ConfigureAwait(false);
-        using var discovery = access.Request(HttpMethod.Get, $"{AsterismRoute}/ports");
-        var listing = await SendAsync<PortDirectory>(discovery, cancellation).ConfigureAwait(false);
-        var target = listing.Items?.FirstOrDefault(port => port?.Id == portId && port.Direction == "input");
-        if (target == null)
-            throw new NuncConnectionException(ErrorMessage("PORT_NOT_FOUND"));
-        if (!StrongTag(target.ETag))
-            throw new NuncConnectionException(ErrorMessage("PRECONDITION_REQUIRED"));
-
-        var payload = JsonSerializer.SerializeToUtf8Bytes(collection.Payload, JsonOptions);
-        if (payload.Length > access.Status.MaxBodyBytes)
+        // A different grant has no receipt history for this request.
+        if (previousAccess != null && !ReferenceEquals(previousAccess, access))
+            throw new NuncConnectionException("The original send grant has expired. Press Send to start a new delivery.");
+        if (collection.Utf8.Length > access.Status.MaxBodyBytes)
             throw new NuncConnectionException(ErrorMessage("CONTENT_TOO_LARGE"));
 
-        var requestId = Guid.NewGuid();
         var receiptPath = $"{ApiPrefix}/requests/{requestId:D}";
-        using (var request = access.Request(HttpMethod.Put, route))
-        {
-            request.Content = new ReadOnlyMemoryContent(payload);
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-            request.Headers.Add("X-Tor-Request-Id", requestId.ToString("D"));
-            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(target.ETag!));
-
-            using var response = await SendForStatusAsync(request, HttpStatusCode.Accepted, cancellation).ConfigureAwait(false);
-            if (response.Headers.Location?.OriginalString != receiptPath)
-                throw new NuncConnectionException("Torquetum returned an invalid receipt address.");
-        }
-
-        // An accepted write is pending until its receipt confirms the project committed it.
-        using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        wait.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
+            if (previousAccess == null)
+                await PublishAsync(cancellation).ConfigureAwait(false);
+
+            // A write can complete after this client stops waiting. On retry, look up its receipt first.
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            wait.CancelAfter(TimeSpan.FromSeconds(15));
+            var canResend = previousAccess != null;
             while (true)
             {
                 using var request = access.Request(HttpMethod.Get, receiptPath);
-                using var response = await SendForStatusAsync(request, HttpStatusCode.OK, wait.Token).ConfigureAwait(false);
+                using var response = await SendForStatusAsync(request, HttpStatusCode.OK, wait.Token,
+                    canResend ? HttpStatusCode.NotFound : null).ConfigureAwait(false);
+                canResend = false;
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // A missing receipt on the first retry allows one resend with the same ID and bytes.
+                    await PublishAsync(wait.Token).ConfigureAwait(false);
+                    continue;
+                }
+
                 var receipt = await ReadJsonAsync<ReceiptResponse>(response, wait.Token).ConfigureAwait(false);
                 if (receipt.RequestId != requestId) throw new JsonException();
-                if (receipt.State == "committed" && receipt.Result is { HttpStatus: 200 } committed
-                    && committed.Id == portId && StrongTag(committed.ETag)) return;
+                if (receipt.State == "committed" && receipt.Result is { HttpStatus: 200 } committed && committed.Id == id)
+                    return;
                 if (receipt.State == "rejected" && receipt.Result is { HttpStatus: >= 400 and < 600 } rejected
                     && rejected.Error != null) throw ErrorException(rejected.Error, (HttpStatusCode)rejected.HttpStatus);
                 if (receipt.State != "pending" || receipt.Result != null) throw new JsonException();
@@ -76,34 +69,52 @@ internal static partial class NuncClient
                     .ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        catch (Exception failure) when (!cancellation.IsCancellationRequested && failure is
+            OperationCanceledException or HttpRequestException or JsonException or NuncConnectionException { Code: "BRIDGE_UNAVAILABLE" })
         {
-            throw new NuncConnectionException("Send confirmation timed out. Press Send again to publish the current collection.");
+            throw new NuncConnectionException("Send is unconfirmed. Press Send again to check this delivery.", unconfirmedAccess: access);
+        }
+
+        async Task PublishAsync(CancellationToken token)
+        {
+            using var request = access.Request(HttpMethod.Put, route);
+            request.Content = new ReadOnlyMemoryContent(collection.Utf8);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            request.Headers.Add("X-Tor-Request-Id", requestId.ToString("D"));
+            using var response = await SendForStatusAsync(request, HttpStatusCode.Accepted, token).ConfigureAwait(false);
+            if (response.Headers.Location?.OriginalString != receiptPath) throw new JsonException();
         }
     }
 
-    internal static async Task<GeometryCollection> ReadGeometryAsync(ProjectSession project, ulong documentId,
-        string portId, CancellationToken cancellation)
+    internal static async Task<GeometryDelivery> ReadGeometryAsync(ProjectSession project, ulong documentId,
+        string id, CancellationToken cancellation)
     {
-        var route = PortRoute("outputs", portId);
+        var route = ExchangeRoute("outputs", id);
         var access = await project.AccessAsync(documentId, cancellation).ConfigureAwait(false);
         using var request = access.Request(HttpMethod.Get, route);
-        var payload = await SendAsync<JsonElement>(request, cancellation).ConfigureAwait(false);
-        return GeometryCollection.FromOwnedPayload(payload);
+        using var response = await SendForStatusAsync(request, HttpStatusCode.OK, cancellation).ConfigureAwait(false);
+        // Preserve the strong revision tag alongside the validated Collection for acknowledgement.
+        if (response.Headers.ETag is not { IsWeak: false } revision || revision.Tag == "*") throw new JsonException();
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellation).ConfigureAwait(false);
+        return new GeometryDelivery(GeometryCollection.FromUtf8(bytes), route, revision);
     }
 
-    private static bool StrongTag(string? value) =>
-        EntityTagHeaderValue.TryParse(value, out var tag) && !tag.IsWeak && tag.Tag != "*";
+    /// <summary>Releases this version after the component owns the Collection.</summary>
+    internal static async Task AcknowledgeAsync(ProjectSession project, ulong documentId, GeometryDelivery delivery,
+        CancellationToken cancellation)
+    {
+        var access = await project.AccessAsync(documentId, cancellation).ConfigureAwait(false);
+        using var request = access.Request(HttpMethod.Delete, delivery.Route);
+        request.Headers.IfMatch.Add(delivery.Revision);
+        // A newer publication means this version is already gone.
+        using var response = await SendForStatusAsync(request, HttpStatusCode.NoContent, cancellation,
+            HttpStatusCode.PreconditionFailed).ConfigureAwait(false);
+    }
 
-    private static void ValidatePortId(string id)
+    private static string ExchangeRoute(string direction, string id)
     {
         if (id.Length == 0 || id.Any(character => !(char.IsAsciiLetterOrDigit(character) || character is '-' or '_')))
             throw new NuncConnectionException("ID accepts letters, numbers, hyphens and underscores.");
-    }
-
-    private static string PortRoute(string direction, string portId)
-    {
-        ValidatePortId(portId);
-        return $"{AsterismRoute}/{direction}/{portId}";
+        return $"{AsterismRoute}/{direction}/{id}";
     }
 }

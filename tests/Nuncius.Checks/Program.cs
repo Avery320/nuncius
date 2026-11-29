@@ -33,7 +33,7 @@ internal static class NuncChecks
     }
 
     static GeometryCollection Parse(string json) =>
-        GeometryCollection.FromOwnedPayload(JsonSerializer.Deserialize<JsonElement>(json));
+        GeometryCollection.FromUtf8(System.Text.Encoding.UTF8.GetBytes(json));
 
     static void CheckGeometry(string basic, string cad)
     {
@@ -154,11 +154,13 @@ internal static class NuncChecks
 
         async Task<JsonElement> RoundTrip(GeometryCollection value)
         {
-            await NuncClient.SendGeometryAsync(session, documentId, id, value, token);
+            await NuncClient.SendGeometryAsync(session, documentId, id, value, Guid.NewGuid(), null, token);
             Console.WriteLine("In Asterism, press Read on Geometry Input and Send on Geometry Output. Then press Enter here.");
             Check(Console.ReadLine() != null, "manual Asterism exchange confirmed");
             var published = await NuncClient.ReadGeometryAsync(session, documentId, id, token);
-            return published.Payload.GetProperty("branches");
+            var branches = published.Collection.Payload.GetProperty("branches");
+            await NuncClient.AcknowledgeAsync(session, documentId, published, token);
+            return branches;
         }
     }
 

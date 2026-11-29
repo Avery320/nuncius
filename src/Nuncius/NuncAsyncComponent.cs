@@ -88,6 +88,7 @@ public abstract class NuncAsyncComponent : GH_Component
         EtoApplication.Instance.AsyncInvoke(() =>
         {
             var current = ReferenceEquals(_operation, operation);
+            // Retire the completed request before its accept callback can start an acknowledgement.
             if (current) _operation = null;
             operation.Dispose();
             if (!current || !ReferenceEquals(OnPingDocument(), document))

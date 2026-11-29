@@ -17,7 +17,7 @@ Nuncius is a Grasshopper plugin for exchanging geometry and data trees with Torq
 │       ├── NuncAssemblyInfo.cs           # 外掛名稱、識別碼與作者資訊
 │       ├── ConnectToTorquetum.cs            # 以配對碼建立或關閉 Project 連線
 │       ├── SendGeometry.cs                  # 送出完整幾何樹並追蹤寫入回執
-│       ├── ReadGeometry.cs                  # 讀取 Geometry Output 的完成結果
+│       ├── ReadGeometry.cs                  # 接管待收 Collection 後確認收件
 │       ├── GeometryCollectionComponents.cs  # Build 與 Unpack 元件
 │       ├── NuncAsyncComponent.cs         # 共用非同步請求與文件生命週期
 │       ├── NuncClient.cs                 # Tor API 配對、Project 狀態及 HTTP 錯誤
@@ -68,7 +68,7 @@ dotnet build src/Nuncius/Nuncius.csproj --configuration Release
 Rhino 與提供 **Tor API V0.0** 的 Torquetum Desktop 或本機 Web 須在同一台電腦執行。獨立 Project 可讀寫，LAN 共享 Project 完成同步後可讀取。
 
 1. 首次在 Torquetum 的 **Project Settings → External Connections** 按 **Copy**，將單次配對碼貼到 Grasshopper Panel。把 Panel 接到 **Connect to Torquetum** 的 **Pairing Code**，將 **Connect** 切成 `True`。用 **Project** 輸出連接收發元件，並儲存 Grasshopper 定義以保留同一個連線元件。
-2. **Grasshopper → Asterism。** 把 Rhino 幾何接到 **Build Geometry Collection**，再將 **Collection** 接到 **Send Geometry**。在 **Send Geometry** 和 Asterism **Geometry Input** 填入相同的 **ID**。用 Grasshopper Button 觸發 **Send**，顯示 **Sent** 後，在 **Geometry Input** 按 **Read** 更新接線下游。
+2. **Grasshopper → Asterism。** 把 Rhino 幾何接到 **Build Geometry Collection**，再將 **Collection** 接到 **Send Geometry**。填入 **ID** 後用 Grasshopper Button 觸發 **Send**。顯示 **Sent** 後，在 Asterism 以同 ID 的 **Geometry Input** 按 **Read**，即可更新下游。Geometry Input 可以在發送後才建立。
 3. **Asterism → Grasshopper。** 將幾何接到 **Geometry Output**，並在 **Geometry Output** 與 **Read Geometry** 填入相同的 **ID**。在 Asterism 按 **Send**，再用 Grasshopper Button 觸發 **Read**。把讀回的 **Collection** 接到 **Unpack Geometry Collection** 還原成 Rhino 幾何。
 
 要驗收往返，可將 **Geometry Input** 接到 **Geometry Output**。在 Asterism 要把幾何存入 Station 時，使用 **Bake**。
@@ -77,7 +77,7 @@ Nuncius 在目前電腦上記住這個元件的授權。重新開啟同一個 To
 
 Build 與 Unpack 可離線操作，會讀取 Grasshopper 定義所關聯的 Rhino 文件模型單位。Tor API 以公尺交換，Torquetum 依專案設定顯示尺寸。交換會保留分支路徑、分支內順序、空分支和 null 槽。圖塊、點雲和不連通的 BRep 會在原分支展開，每個展開項目依序放在原項目的位置。
 
-兩個方向都以 ID 保留最近一次送出的一份資料。改動上游幾何後，依序按 **Send → Read** 更新接收端。**Connect** 切成 `False` 會取消本地等待並清除連線，Torquetum 已受理的寫入仍可完成。
+兩個方向都以 ID 暫存最近一次成功送出的資料。接收端接管資料後，專案清除該版暫存。上游改動後可用同一 ID 再按 **Send → Read**。若發送結果未確認，對同一份 Collection 再按 **Send** 時會先查原回執。
 
 ## Rhino 幾何轉換
 

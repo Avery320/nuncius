@@ -3,17 +3,18 @@ using Grasshopper.Kernel;
 
 namespace Torquetum.Nuncius;
 
-/// <summary>Publishes the current Collection to one Asterism input when the user presses Send.</summary>
+/// <summary>Publishes the current Collection to a Project ID on demand.</summary>
 public sealed class SendGeometry : NuncAsyncComponent
 {
     private sealed record Target(ProjectSession Project, string Id);
+    // Track receipt identity without keeping a previous geometry payload alive.
+    private sealed record Attempt(Guid RequestId, WeakReference<GeometryCollection> Collection, bool Confirmed);
 
     private Target? _target;
-    // Track the acknowledged snapshot without keeping old geometry alive.
-    private WeakReference<GeometryCollection>? _sent;
+    private Attempt? _attempt;
 
     public SendGeometry()
-        : base("Send Geometry", "Send Geometry", "Send a Geometry Collection to an Asterism input on demand.", "Exchange") { }
+        : base("Send Geometry", "Send Geometry", "Send a Geometry Collection to a Project ID on demand.", "Exchange") { }
 
     public override Guid ComponentGuid => new("9d700ca8-b14a-4b59-b587-4d86490a705f");
     protected override System.Drawing.Bitmap Icon => ComponentIcons.Load("SendGeometry");
@@ -22,7 +23,7 @@ public sealed class SendGeometry : NuncAsyncComponent
     {
         manager.AddParameter(new NuncProjectParameter());
         manager.AddParameter(new NuncCollectionParameter());
-        manager.AddTextParameter("ID", "ID", "Use the same ID on the Asterism Geometry Input.", GH_ParamAccess.item);
+        manager.AddTextParameter("ID", "ID", "Asterism can read the delivery using this ID.", GH_ParamAccess.item);
         manager.AddBooleanParameter("Send", "Send", "Connect a Grasshopper Button to send once per press.", GH_ParamAccess.item);
         for (var i = 0; i < 4; i++)
             manager[i].Optional = true;
@@ -44,27 +45,34 @@ public sealed class SendGeometry : NuncAsyncComponent
         {
             CancelRequest();
             _target = next;
-            _sent = null;
+            _attempt = null;
         }
 
         if (ButtonPressed(data, 3) && !IsPending && collection is { GeometryCount: > 0 }
             && next is { } target && CanUseProject(document, target.Project))
         {
-            _sent = null;
+            // Retry an unconfirmed send only while its target and immutable Collection are still current.
+            var access = Failure?.UnconfirmedAccess;
+            var resume = access != null && _attempt?.Collection.TryGetTarget(out var previous) == true
+                && ReferenceEquals(previous, collection);
+            var attempt = _attempt = resume ? _attempt!
+                : new Attempt(Guid.NewGuid(), new WeakReference<GeometryCollection>(collection), false);
             var documentId = document.RuntimeID;
             StartRequest(document, target.Project, async cancellation =>
                 {
-                    await NuncClient.SendGeometryAsync(target.Project, documentId, target.Id, collection, cancellation)
+                    await NuncClient.SendGeometryAsync(target.Project, documentId, target.Id, collection, attempt.RequestId,
+                        resume ? access : null, cancellation)
                         .ConfigureAwait(false);
-                    return new WeakReference<GeometryCollection>(collection);
-                }, sent => _sent = sent);
+                    return attempt with { Confirmed = true };
+                }, sent => _attempt = sent);
         }
 
         var status = project == null ? "Connect Project"
-            : id == null ? "Set the Geometry Input ID"
+            : id == null ? "Set the exchange ID"
             : collection is not { GeometryCount: > 0 } ? "Connect Collection"
             : IsPending ? "Sending…"
-            : _sent?.TryGetTarget(out var sent) == true && ReferenceEquals(sent, collection) ? "Sent" : "Ready to send";
+            : _attempt is { Confirmed: true } sent && sent.Collection.TryGetTarget(out var sentCollection)
+                && ReferenceEquals(sentCollection, collection) ? "Sent" : "Ready to send";
         var error = Failure?.Message;
         ReportStatus(data, 0, error ?? status, error);
     }
@@ -72,6 +80,6 @@ public sealed class SendGeometry : NuncAsyncComponent
     protected override void ResetState()
     {
         _target = null;
-        _sent = null;
+        _attempt = null;
     }
 }
