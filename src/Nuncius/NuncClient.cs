@@ -162,6 +162,7 @@ internal static partial class NuncClient
         "PAIRING_REQUIRED" => "Pair with the project again.",
         _ when serverMessage is { Length: > 0 and <= 1024 } && !string.IsNullOrWhiteSpace(serverMessage) => serverMessage,
         "PROJECT_BUSY" => "The Torquetum project is busy. Try again when it is ready.",
+        "PROJECT_NOT_RUNNING" => "Open the paired Project in Torquetum Studio to exchange geometry.",
         "READ_ONLY" => "This project currently accepts only read access.",
         "PROJECT_SYNC_PENDING" => "Wait for the Torquetum project to finish synchronizing.",
         "CONTENT_TOO_LARGE" => "The collection exceeds the Torquetum transfer limit.",

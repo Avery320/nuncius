@@ -72,7 +72,7 @@ public sealed class ConnectToTorquetum : NuncAsyncComponent
 
         data.SetData(0, new NuncProject(connected));
         var project = connected.Status;
-        var warning = !project.CanRead || project.AvailabilityReason == "PROJECT_BUSY"
+        var warning = !project.CanRead || project.AvailabilityReason is "PROJECT_BUSY" or "PROJECT_NOT_RUNNING"
             ? NuncClient.ErrorMessage(project.AvailabilityReason ?? "PROJECT_BUSY") : null;
         ReportStatus(data, 1, project.ProjectName, warning);
     }
