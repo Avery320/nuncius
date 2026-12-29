@@ -234,6 +234,8 @@ internal static partial class NuncClient
         public required bool CanRead { get; init; }
         public required bool CanWrite { get; init; }
         public ProjectLimits? Limits { get; init; }
+        public string[]? CollectionVersions { get; init; }
+        public string[]? Kinds { get; init; }
         public string? AvailabilityReason { get; init; }
 
         public ProjectStatus Status()
@@ -244,7 +246,7 @@ internal static partial class NuncClient
             if (Limits?.MaxBodyBytes is not (> 0 and var advertised))
                 throw new JsonException();
             return new ProjectStatus(ProjectId, InstanceId, ProjectName, CanRead, CanWrite, AvailabilityReason,
-                Math.Min(advertised, GeometryCollection.MaxExchangeBytes));
+                Math.Min(advertised, GeometryCollection.MaxExchangeBytes), CollectionVersions, Kinds);
         }
     }
 

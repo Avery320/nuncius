@@ -32,6 +32,10 @@ internal static partial class NuncClient
             throw new NuncConnectionException("The original send grant has expired. Press Send to start a new delivery.");
         if (collection.Utf8.Length > access.Status.MaxBodyBytes)
             throw new NuncConnectionException(ErrorMessage("CONTENT_TOO_LARGE"));
+        var version = collection.Payload.GetProperty("schemaVersion").GetString()!;
+        if (!(access.Status.CollectionVersions?.Contains(version) ?? (version == "0.0"))
+            || (access.Status.Kinds is { } kinds && !collection.Kinds.IsSubsetOf(kinds)))
+            throw new NuncConnectionException($"This project cannot receive the geometry in this V{version} collection.");
 
         var receiptPath = $"{ApiPrefix}/requests/{requestId:D}";
         try
