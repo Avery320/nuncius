@@ -294,7 +294,7 @@ internal static class GeometryCollectionConverter
                 kind = "box", plane = EncodeFrame(box.Plane, scale),
                 x = Interval(box.X, scale), y = Interval(box.Y, scale), z = Interval(box.Z, scale),
             },
-            Mesh mesh => EncodeMesh(mesh, scale),
+            Mesh mesh => EncodeMesh(mesh, scale, ref version),
             Arc or Circle or Ellipse or Rectangle3d =>
                 throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not construct a valid curve."),
             _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY",
@@ -442,18 +442,30 @@ internal static class GeometryCollectionConverter
         return true;
     }
 
-    private static object EncodeMesh(Mesh original, double scale)
+    // Rhino stores sRGB bytes. The geometry buffer and wire format use linear-light floats.
+    private static double LinearChannel(byte value)
     {
-        // Quad triangulation changes Rhino geometry, so run it on a copy.
-        using var copy = original.Faces.QuadCount == 0 ? null : original.DuplicateMesh();
-        var mesh = copy ?? original;
-        if (copy != null && !copy.Faces.ConvertQuadsToTriangles())
-            throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not triangulate the mesh.");
+        var s = value / 255d;
+        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+    }
+
+    private static int SrgbByte(double linear) => (int)Math.Round(255 * (linear <= 0.0031308
+        ? 12.92 * linear : 1.055 * Math.Pow(linear, 1 / 2.4) - 0.055));
+
+    private static object EncodeMesh(Mesh mesh, double scale, ref string version)
+    {
+        var positions = Enumerable.Range(0, mesh.Vertices.Count).Select(i => Point(mesh.Vertices.Point3dAt(i), scale)).ToArray();
+        var faces = mesh.Faces.Select(f => f.IsQuad ? new[] { f.A, f.B, f.C, f.D } : new[] { f.A, f.B, f.C }).ToArray();
+        if (mesh.Faces.QuadCount == 0 && mesh.Normals.Count == 0 && mesh.VertexColors.Count == 0)
+            return new { kind = "triangle-mesh", positions, triangles = faces };
+
+        version = "0.1";
         return new
         {
-            kind = "triangle-mesh",
-            positions = Enumerable.Range(0, mesh.Vertices.Count).Select(vertex => Point(mesh.Vertices.Point3dAt(vertex), scale)).ToArray(),
-            triangles = mesh.Faces.Select(face => new[] { face.A, face.B, face.C }).ToArray(),
+            kind = "mesh", positions, faces,
+            normals = mesh.Normals.Count == 0 ? null : mesh.Normals.Select(n => Vector(n)).ToArray(),
+            colors = mesh.VertexColors.Count == 0 ? null : mesh.VertexColors
+                .Select(c => new[] { LinearChannel(c.R), LinearChannel(c.G), LinearChannel(c.B), c.A / 255d }).ToArray(),
         };
     }
 
@@ -470,7 +482,7 @@ internal static class GeometryCollectionConverter
             "nurbs" => DecodeSpline(item, scale),
             "plane" => new GH_Plane(ReadPlane(item, scale)),
             "box" => new GH_Box(new Box(ReadPlane(item.GetProperty("plane"), scale), Section("x"), Section("y"), Section("z"))),
-            "triangle-mesh" => DecodeMesh(item, scale),
+            "triangle-mesh" or "mesh" => DecodeMesh(item, scale),
             "group" => DecodeGroup(item, scale, document, ref toleranceMetres),
             "brep-step" => new GH_Brep(RhinoStepGeometry.Decode(item.GetProperty("shapeType").GetString()!,
                 item.GetProperty("step").GetString()!, scale, toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document))),
@@ -601,10 +613,23 @@ internal static class GeometryCollectionConverter
                 if (index < 0 || result.Vertices.Point3dAt(index) != point)
                     throw CollectionFormatException.At("PRECISION_LOSS", "Rhino could not retain the mesh vertex in double precision.");
             }
-            foreach (var face in item.GetProperty("triangles").EnumerateArray())
-                result.Faces.AddFace((int)face[0].GetDouble(), (int)face[1].GetDouble(), (int)face[2].GetDouble());
+            foreach (var f in (item.TryGetProperty("faces", out var faces) ? faces : item.GetProperty("triangles")).EnumerateArray())
+            {
+                int a = (int)f[0].GetDouble(), b = (int)f[1].GetDouble(), c = (int)f[2].GetDouble();
+                if (f.GetArrayLength() == 4) result.Faces.AddFace(a, b, c, (int)f[3].GetDouble());
+                else result.Faces.AddFace(a, b, c);
+            }
+            if (item.TryGetProperty("normals", out var normals))
+                foreach (var n in normals.EnumerateArray())
+                    result.Normals.Add(n[0].GetSingle(), n[1].GetSingle(), n[2].GetSingle());
+            if (item.TryGetProperty("colors", out var colors))
+                foreach (var color in colors.EnumerateArray())
+                {
+                    result.VertexColors.Add(System.Drawing.Color.FromArgb((int)Math.Round(color[3].GetDouble() * 255),
+                        SrgbByte(color[0].GetDouble()), SrgbByte(color[1].GetDouble()), SrgbByte(color[2].GetDouble())));
+                }
             if (!result.IsValid)
-                throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not reconstruct a valid triangle mesh.");
+                throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not reconstruct a valid mesh.");
             return new GH_Mesh(result);
         }
         catch
