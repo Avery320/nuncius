@@ -190,7 +190,8 @@ public sealed class GeometryCollection
                     Interval(item.GetProperty(axis), axis);
                 break;
             case "triangle-mesh":
-                CheckMesh(item);
+            case "mesh":
+                CheckMesh(item, kind == "mesh" ? "faces" : "triangles");
                 break;
             case "group":
                 CheckGroupDepth(depth);
@@ -293,7 +294,7 @@ public sealed class GeometryCollection
             throw Invalid("A plane's direction and normal must not be parallel.", "direction");
     }
 
-    private static void CheckMesh(JsonElement item)
+    private static void CheckMesh(JsonElement item, string faceField)
     {
         var positions = item.GetProperty("positions");
         var vertices = Elements(positions, "positions", 3);
@@ -306,19 +307,50 @@ public sealed class GeometryCollection
         }
 
         index = 0;
-        foreach (var face in Elements(item.GetProperty("triangles"), "triangles", 1))
+        foreach (var face in Elements(item.GetProperty(faceField), faceField, 1))
         {
-            RequireLength(face, 3, "triangles", index);
-            var a = Integer(face[0], "triangles", index);
-            var b = Integer(face[1], "triangles", index);
-            var c = Integer(face[2], "triangles", index);
-            if (a >= points.Length || b >= points.Length || c >= points.Length)
-                throw CollectionFormatException.At("MESH_INDEX_OUT_OF_RANGE", "A triangle refers to a missing vertex.", IndexedField("triangles", index));
-            // The cross product vanishes for repeated or collinear vertices.
-            var normal = Vector3d.CrossProduct(points[b] - points[a], points[c] - points[a]);
-            if (normal == Vector3d.Zero || !double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
-                throw Invalid("A triangle must have a finite, nonzero area.", IndexedField("triangles", index));
+            var quad = faceField == "faces" && face.ValueKind == JsonValueKind.Array && face.GetArrayLength() == 4;
+            RequireLength(face, quad ? 4 : 3, faceField, index);
+            int Vertex(int corner)
+            {
+                var vertex = Integer(face[corner], faceField, index);
+                return vertex < points.Length ? vertex : throw CollectionFormatException.At("MESH_INDEX_OUT_OF_RANGE",
+                    "A face refers to a missing vertex.", IndexedField(faceField, index));
+            }
+            void CheckArea(int a, int b, int c)
+            {
+                var normal = Vector3d.CrossProduct(points[b] - points[a], points[c] - points[a]);
+                if (!normal.IsValid || normal.IsZero) throw Invalid("A triangle must have finite, nonzero area.", IndexedField(faceField, index));
+            }
+            int a = Vertex(0), b = Vertex(1), c = Vertex(2);
+            CheckArea(a, b, c);
+            if (quad)
+            {
+                int d = Vertex(3);
+                if (b == d) throw Invalid("A quad requires four distinct vertices.", IndexedField(faceField, index));
+                CheckArea(a, c, d);
+            }
             index++;
+        }
+
+        if (item.TryGetProperty("normals", out var normals))
+        {
+            RequireLength(normals, points.Length, "normals");
+            foreach (var normal in normals.EnumerateArray())
+            {
+                var n = Coordinates(normal, "normals");
+                if (!((Vector3f)(Vector3d)n).IsValid) throw Invalid("A normal must fit in a finite float.", "normals");
+            }
+        }
+        if (item.TryGetProperty("colors", out var colors))
+        {
+            RequireLength(colors, points.Length, "colors");
+            foreach (var color in colors.EnumerateArray())
+            {
+                RequireLength(color, 4, "colors");
+                if (color.EnumerateArray().Any(v => Number(v, "colors") is < 0 or > 1))
+                    throw Invalid("Color channels must be between zero and one.", "colors");
+            }
         }
     }
 

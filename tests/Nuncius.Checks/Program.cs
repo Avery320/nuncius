@@ -28,6 +28,7 @@ internal static class NuncChecks
         var cad = File.ReadAllText(Path.Combine(fixtures, "geometry-collection.json"));
         CheckGeometry(basic, cad);
         CheckGroup(Parse(File.ReadAllText(Path.Combine(fixtures, "geometry-collection-group.json"))));
+        CheckMesh(Parse(File.ReadAllText(Path.Combine(fixtures, "geometry-collection-mesh.json"))));
         CheckCurves(Parse(File.ReadAllText(Path.Combine(fixtures, "geometry-collection-curves.json"))));
         if (exchange)
             await CheckExchange(Parse(basic), JsonNode.Parse(cad)!, Console.ReadLine() ?? "");
@@ -70,6 +71,21 @@ internal static class NuncChecks
         }
     }
 
+    static void CheckMesh(GeometryCollection fixture)
+    {
+        var diagnostics = new List<CollectionDiagnostic>();
+        var input = GeometryCollectionConverter.Unpack(fixture, 1000, diagnostics, null)!;
+        var wire = GeometryCollectionConverter.Build(input, 0.001, diagnostics, null)!;
+        var output = GeometryCollectionConverter.Unpack(wire, 1000, diagnostics, null)!;
+        using var a = ((GH_Mesh)input.Branches[0][0]).Value;
+        using var b = ((GH_Mesh)output.Branches[0][0]).Value;
+        Check(diagnostics.Count == 0 && a.Faces.QuadCount == 1 && b.Faces.SequenceEqual(a.Faces)
+            && b.Vertices.SequenceEqual(a.Vertices) && a.Normals.Count == 5 && b.Normals.SequenceEqual(a.Normals)
+            && b.VertexColors.SequenceEqual(a.VertexColors), "native mesh topology, index order, vertex normals and colors");
+        Check(b.VertexColors[3].ToArgb() == System.Drawing.Color.FromArgb(255, 51, 102, 153).ToArgb()
+            && b.VertexColors[4].A == 128, "linear vertex RGB and opacity round-trip through sRGB bytes");
+    }
+
     static void CheckGeometry(string basic, string cad)
     {
         var collection = Parse(basic);
@@ -110,10 +126,10 @@ internal static class NuncChecks
         quad.Vertices.Add(0, 100, 0);
         quad.Faces.AddFace(0, 1, 2, 3);
         geometry.Append(new GH_Mesh(quad), path);
-        var triangulated = GeometryCollectionConverter.Build(geometry, metresPerCentimetre, diagnostics, null);
+        var polygons = GeometryCollectionConverter.Build(geometry, metresPerCentimetre, diagnostics, null);
         Check(diagnostics.Count == 0
-            && triangulated?.Payload.GetProperty("branches")[1].GetProperty("items")[0].GetProperty("triangles").GetArrayLength() == 2
-            && quad.Faces.QuadCount == 1, "a quad is triangulated without diagnostics or changes to the source mesh");
+            && polygons?.Payload.GetProperty("branches")[1].GetProperty("items")[0].GetProperty("faces")[0].GetArrayLength() == 4
+            && quad.Faces.QuadCount == 1, "one Rhino quad remains one face");
         geometry.Append(new GH_Integer(1), path);
         Check(GeometryCollectionConverter.Build(geometry, metresPerCentimetre, diagnostics, null) == null
             && diagnostics.Count == 1 && diagnostics[0] is { Code: "UNSUPPORTED_GEOMETRY", ItemIndex: 1, Path: { } failedPath }
