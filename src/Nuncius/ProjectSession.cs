@@ -12,7 +12,7 @@ namespace Torquetum.Nuncius;
 // The project ID identifies the saved project. The instance ID identifies its current runtime.
 internal sealed record ProjectStatus(
     string ProjectId, Guid InstanceId, string ProjectName, bool CanRead, bool CanWrite,
-    string? AvailabilityReason, int MaxBodyBytes)
+    string? AvailabilityReason, int MaxBodyBytes, string[]? CollectionVersions = null, string[]? Kinds = null)
 {
     internal bool Matches(string projectId, Guid instanceId) => ProjectId == projectId && InstanceId == instanceId;
 }

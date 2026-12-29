@@ -14,6 +14,7 @@ namespace Torquetum.Nuncius;
 internal static class GeometryCollectionConverter
 {
     private const double ParameterTolerance = 1e-10;
+    private const string PeriodicSeamKey = "Torquetum.PeriodicSeam";
     private const double DefaultCurveToleranceMetres = 0.0001;
 
     // Deferred STEP exports retain the destination slot and the source branch, item and member path.
@@ -38,6 +39,7 @@ internal static class GeometryCollectionConverter
     {
         var branches = new List<(int[] Path, object?[] Slots)>(geometry.PathCount);
         var cad = new List<StepItem>();
+        var version = "0.0";
         HashSet<Guid>? activeBlocks = null;
         for (var branchIndex = 0; branchIndex < geometry.PathCount; branchIndex++)
         {
@@ -85,7 +87,7 @@ internal static class GeometryCollectionConverter
             {
                 path = branch.Path,
                 items = Flatten(branch.Slots),
-            })));
+            }), version));
         }
         catch (CollectionFormatException error)
         {
@@ -181,7 +183,7 @@ internal static class GeometryCollectionConverter
                 : null;
             if (placement is { } position && (placed == null || !placed.Transform(position) || !placed.IsValid))
                 throw CollectionFormatException.At("INVALID_BLOCK_TRANSFORM", "Rhino could not place a block member.");
-            slots[slot] = EncodeItem(placed ?? value, typeName, scale, document);
+            slots[slot] = EncodeItem(placed ?? value, typeName, scale, document, ref version);
         }
     }
 
@@ -263,7 +265,7 @@ internal static class GeometryCollectionConverter
         }
     }
 
-    private static object EncodeItem(object? native, string? typeName, double scale, RhinoDoc? document)
+    private static object EncodeItem(object? native, string? typeName, double scale, RhinoDoc? document, ref string version)
     {
         object EncodeLine(Point3d from, Point3d to, Interval? domain = null) => new
         {
@@ -283,7 +285,7 @@ internal static class GeometryCollectionConverter
             Rhino.Geometry.Point point => EncodePoint(point.Location, scale),
             Line line => EncodeLine(line.From, line.To),
             LineCurve line => EncodeLine(line.PointAtStart, line.PointAtEnd, line.Domain),
-            Curve curve => EncodeCurve(curve, scale, document),
+            Curve curve => EncodeCurve(curve, scale, document, ref version),
             Polyline polyline => EncodePolyline(polyline, scale),
             Rectangle3d rectangle when rectangle.IsValid => EncodePolyline(rectangle.ToPolyline(), scale),
             Plane plane => EncodeFrame(plane, scale, "plane"),
@@ -307,11 +309,27 @@ internal static class GeometryCollectionConverter
         kind, origin = Point(plane.Origin, scale), normal = Vector(plane.ZAxis), direction = Vector(plane.XAxis),
     };
 
-    private static object EncodeCurve(Curve curve, double scale, RhinoDoc? document)
+    private static object EncodeCurve(Curve curve, double scale, RhinoDoc? document, ref string version)
     {
         if (!curve.IsValid)
             throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not read a valid curve.");
         var closed = curve.IsClosed;
+        if (curve is ArcCurve circular)
+        {
+            version = "0.1";
+            var arc = circular.Arc;
+            var radial = circular.PointAtStart - arc.Center;
+            var plane = EncodeFrame(new Plane(arc.Center, radial, circular.TangentAtStart), scale);
+            var radius = Scale(arc.Radius, scale);
+            var domain = Interval(curve.Domain, 1);
+            return closed ? new { kind = "circle", plane, radius, domain }
+                : new { kind = "arc", plane, radius, sweep = arc.Angle, domain };
+        }
+        if (curve is NurbsCurve spline)
+        {
+            version = "0.1";
+            return EncodeSpline(spline, scale);
+        }
         if (HasLinearSpans(curve) && curve.TryGetPolyline(out var points, out var parameters)
             && points.Count >= 2 && closed == IsClosed(points))
         {
@@ -333,6 +351,54 @@ internal static class GeometryCollectionConverter
             || (closed ? points.First.DistanceTo(points.Last) > tolerance : IsClosed(points)))
             throw CollectionFormatException.At("CURVE_CONVERSION_FAILED", "Rhino could not approximate the curve while preserving closure.");
         return EncodePolyline(points, scale, closed);
+    }
+
+    private static object EncodeSpline(NurbsCurve curve, double scale)
+    {
+        var degree = curve.Degree;
+        var poles = curve.Points;
+        var knots = new double[curve.Knots.Count + 2];
+        for (var i = 0; i < curve.Knots.Count; i++) knots[i + 1] = curve.Knots[i];
+        knots[0] = curve.Knots.SuperfluousKnot(true);
+        knots[^1] = curve.Knots.SuperfluousKnot(false);
+        var wrap = PeriodicWrap(curve);
+        var periodic = wrap > 0;
+        var count = poles.Count - wrap;
+        if (periodic)
+        {
+            var seam = knots[degree];
+            var period = knots[knots.Length - degree - 1] - seam;
+            knots[0] = knots[count] - period;
+            knots[^1] = knots[knots.Length - 1 - count] + period;
+        }
+        var points = new double[count][];
+        var weights = new double[count];
+        for (var i = 0; i < count; i++)
+        {
+            var pole = poles[i];
+            points[i] = Point(pole.Location, scale);
+            weights[i] = pole.Weight;
+        }
+        return new { kind = "nurbs", points, weights, knots, degree, periodic, domain = Interval(curve.Domain, 1) };
+    }
+
+    // OpenNURBS recognizes degree repeated poles. A multiple seam needs fewer repeated
+    // poles to keep both end spans nonempty. Verify the cyclic knots and poles in that case.
+    private static int PeriodicWrap(NurbsCurve curve, bool declaredPeriodic = false)
+    {
+        int degree = curve.Degree, total = curve.Points.Count;
+        if (curve.IsPeriodic) return degree;
+        if (!curve.IsClosed || !(declaredPeriodic || curve.UserDictionary.GetBool(PeriodicSeamKey, false))) return 0;
+        var knots = curve.Knots;
+        int multiplicity = knots.KnotMultiplicity(degree - 1), wrap = degree + 1 - multiplicity;
+        if (wrap <= 0 || (multiplicity == 1 && degree > 1) || knots.KnotMultiplicity(total - 1) != multiplicity) return 0;
+        var count = total - wrap;
+        for (var i = 0; i < wrap; i++)
+            if (!curve.Points[i].Equals(curve.Points[count + i])) return 0;
+        var period = curve.Domain.Length;
+        for (var i = 0; i + count < knots.Count; i++)
+            if (Math.Abs((knots[i + count] - knots[i]) - period) > ParameterTolerance * period) return 0;
+        return wrap;
     }
 
     private static bool HasLinearSpans(Curve curve)
@@ -400,6 +466,8 @@ internal static class GeometryCollectionConverter
             "point" => new GH_Point(Position("position")),
             "line" => DecodeLine(new Line(Position("start"), Position("end")), item),
             "polyline" => DecodePolyline(item, scale),
+            "circle" or "arc" => DecodeCircularCurve(item, scale),
+            "nurbs" => DecodeSpline(item, scale),
             "plane" => new GH_Plane(ReadPlane(item, scale)),
             "box" => new GH_Box(new Box(ReadPlane(item.GetProperty("plane"), scale), Section("x"), Section("y"), Section("z"))),
             "triangle-mesh" => DecodeMesh(item, scale),
@@ -408,6 +476,42 @@ internal static class GeometryCollectionConverter
                 item.GetProperty("step").GetString()!, scale, toleranceMetres ??= RhinoStepGeometry.ToleranceMetres(document))),
             _ => throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "This collection version cannot be unpacked."),
         };
+    }
+
+    private static GH_Curve DecodeCircularCurve(JsonElement item, double scale)
+    {
+        var plane = ReadPlane(item.GetProperty("plane"), scale);
+        var radius = Scale(item.GetProperty("radius").GetDouble(), scale);
+        var curve = item.TryGetProperty("sweep", out var sweep)
+            ? new ArcCurve(new Arc(plane, radius, sweep.GetDouble())) : new ArcCurve(new Circle(plane, radius));
+        return FinishCurve(curve, item);
+    }
+
+    private static GH_Curve DecodeSpline(JsonElement item, double scale)
+    {
+        var points = item.GetProperty("points").EnumerateArray().Select(p => Point(p, scale)).ToArray();
+        var weights = item.GetProperty("weights").EnumerateArray().Select(w => w.GetDouble()).ToArray();
+        var knots = item.GetProperty("knots");
+        var degree = (int)item.GetProperty("degree").GetDouble();
+        var curve = new NurbsCurve(3, weights.Any(w => w != 1), degree + 1, knots.GetArrayLength() - degree - 1);
+        for (var i = 0; i < curve.Points.Count; i++)
+            curve.Points.SetPoint(i, points[i % points.Length], weights[i % points.Length]);
+        for (var i = 0; i < curve.Knots.Count; i++) curve.Knots[i] = knots[i + 1].GetDouble();
+        // A C0 periodic seam and a closed clamped curve can share the same Rhino knot list.
+        if (item.GetProperty("periodic").GetBoolean() && !curve.IsPeriodic && PeriodicWrap(curve, true) > 0)
+            curve.UserDictionary.Set(PeriodicSeamKey, true);
+        return FinishCurve(curve, item);
+    }
+
+    private static GH_Curve FinishCurve(Curve curve, JsonElement item)
+    {
+        var domain = Interval(item.GetProperty("domain"), 1);
+        curve.Domain = domain;
+        if (curve.IsValid && curve.Domain == domain &&
+            (!item.TryGetProperty("periodic", out var periodic) || (PeriodicWrap((NurbsCurve)curve) > 0) == periodic.GetBoolean()))
+            return new GH_Curve(curve);
+        curve.Dispose();
+        throw CollectionFormatException.At("INVALID_GEOMETRY", "Rhino could not reconstruct the curve and its parameter domain.");
     }
 
     // Recreate the native Group so Grasshopper's Ungroup can recover its ordered direct members.

@@ -48,7 +48,8 @@ public sealed class GeometryCollection
     private static readonly int MaxGroupDepth = Contract.GetProperty("x-tor-max-group-depth").GetInt32();
     private static readonly JsonElement CollectionProperties = Contract.GetProperty("properties");
     private static readonly JsonElement Definitions = Contract.GetProperty("$defs");
-    private static readonly string SchemaVersion = CollectionProperties.GetProperty("schemaVersion").GetProperty("const").GetString()!;
+    private static readonly HashSet<string> LegacyKinds = Definitions.GetProperty("legacyGeometry").GetProperty("properties")
+        .GetProperty("kind").GetProperty("enum").EnumerateArray().Select(v => v.GetString()!).ToHashSet(StringComparer.Ordinal);
     private static readonly ObjectFields CollectionFields = ObjectFields.Read(Contract);
     private static readonly ObjectFields BranchFields = ObjectFields.Read(CollectionProperties.GetProperty("branches").GetProperty("items"));
     private static readonly ObjectFields PlaneFields = ObjectFields.Read(Definitions.GetProperty("planeFrame"));
@@ -57,17 +58,19 @@ public sealed class GeometryCollection
             shape => shape.GetProperty("properties").GetProperty("kind").GetProperty("const").GetString()!,
             ObjectFields.Read, StringComparer.Ordinal);
 
-    private GeometryCollection(ReadOnlyMemory<byte> utf8, JsonElement payload, int branchCount, int count, int geometryCount)
+    private GeometryCollection(ReadOnlyMemory<byte> utf8, JsonElement payload, int branchCount, int count, int geometryCount, HashSet<string> kinds)
     {
         Utf8 = utf8;
         Payload = payload;
         BranchCount = branchCount;
         SlotCount = count;
         GeometryCount = geometryCount;
+        Kinds = kinds;
     }
 
     public JsonElement Payload { get; }
     internal ReadOnlyMemory<byte> Utf8 { get; }
+    internal IReadOnlySet<string> Kinds { get; }
     public int BranchCount { get; }
     public int SlotCount { get; }
     public int GeometryCount { get; }
@@ -81,6 +84,8 @@ public sealed class GeometryCollection
         // Keep the same immutable bytes for HTTP and for the JSON document's backing memory.
         var payload = JsonDocument.Parse(utf8).RootElement;
         CollectionFields.Check(payload);
+        var version = payload.GetProperty("schemaVersion").GetString()!;
+        var kinds = new HashSet<string>(StringComparer.Ordinal);
 
         // Nulls count as slots. A group counts as one geometry in its branch, regardless of its member count.
         var source = payload.GetProperty("branches");
@@ -107,7 +112,7 @@ public sealed class GeometryCollection
                 {
                     try
                     {
-                        CheckItem(item);
+                        CheckItem(item, version, kinds);
                         geometryCount++;
                     }
                     catch (CollectionFormatException error)
@@ -127,28 +132,29 @@ public sealed class GeometryCollection
             for (var index = 1; index < branches.Count; index++)
                 if (branches[index - 1].Path.AsSpan().SequenceEqual(branches[index].Path))
                     throw DuplicatePath(branches[index].Path);
-            utf8 = Snapshot(branches.Select(branch => branch.Value));
+            utf8 = Snapshot(branches.Select(branch => branch.Value), version);
             payload = JsonDocument.Parse(utf8).RootElement;
         }
-        return new GeometryCollection(utf8, payload, branches.Count, slots, geometryCount);
+        return new GeometryCollection(utf8, payload, branches.Count, slots, geometryCount, kinds);
     }
 
     private static CollectionFormatException DuplicatePath(int[] path) =>
         new(new("INVALID_COLLECTION", "Duplicate branch path.", path, Field: "path"));
 
     // The encoded snapshot can be shared by validation, sending and retries.
-    internal static byte[] Snapshot<T>(IEnumerable<T> branches) => JsonSerializer.SerializeToUtf8Bytes(
-        new { schemaVersion = SchemaVersion, units = "m", space = "project", branches }, SnapshotOptions);
+    internal static byte[] Snapshot<T>(IEnumerable<T> branches, string schemaVersion) => JsonSerializer.SerializeToUtf8Bytes(
+        new { schemaVersion, units = "m", space = "project", branches }, SnapshotOptions);
 
     // The embedded schema governs fields. These checks enforce geometry invariants across fields.
-    private static void CheckItem(JsonElement item, int depth = 0)
+    private static void CheckItem(JsonElement item, string version, HashSet<string> kinds, int depth = 0)
     {
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("kind", out var value))
             throw Invalid("Expected a geometry object with a kind.", "kind");
         var kind = Text(value, "kind");
-        if (!GeometryFields.TryGetValue(kind, out var fields))
+        if (!GeometryFields.TryGetValue(kind, out var fields) || (version == "0.0" && !LegacyKinds.Contains(kind)))
             throw CollectionFormatException.At("UNSUPPORTED_GEOMETRY", "This geometry kind is unsupported.", "kind");
         fields.Check(item);
+        kinds.Add(kind);
         switch (kind)
         {
             case "point":
@@ -163,6 +169,18 @@ public sealed class GeometryCollection
                 break;
             case "plane":
                 CheckPlane(item);
+                break;
+            case "circle":
+            case "arc":
+                var frame = item.GetProperty("plane");
+                PlaneFields.Check(frame);
+                CheckPlane(frame);
+                if (Number(item.GetProperty("radius"), "radius") <= 0) throw Invalid("Expected a positive radius.", "radius");
+                if (kind == "arc" && Number(item.GetProperty("sweep"), "sweep") is <= 0 or >= (2 * Math.PI))
+                    throw Invalid("Expected an arc sweep between zero and one revolution.", "sweep");
+                break;
+            case "nurbs":
+                CheckSpline(item);
                 break;
             case "box":
                 var plane = item.GetProperty("plane");
@@ -180,7 +198,7 @@ public sealed class GeometryCollection
                 var index = 0;
                 foreach (var member in Elements(item.GetProperty("members"), "members", 1))
                 {
-                    try { CheckItem(member, depth + 1); }
+                    try { CheckItem(member, version, kinds, depth + 1); }
                     catch (CollectionFormatException error)
                     {
                         throw new CollectionFormatException(error.Diagnostic.Within($"members/{index}"));
@@ -197,6 +215,33 @@ public sealed class GeometryCollection
         }
         if (item.TryGetProperty("domain", out var domain))
             Interval(domain, "domain");
+    }
+
+    private static void CheckSpline(JsonElement item)
+    {
+        var degree = Integer(item.GetProperty("degree"), "degree");
+        var points = item.GetProperty("points");
+        foreach (var p in Elements(points, "points", 2)) Coordinates(p, "points");
+        var count = points.GetArrayLength();
+        if (degree is < 1 or > 25 || degree >= count) throw Invalid("Invalid NURBS degree.", "degree");
+        var periodic = item.GetProperty("periodic");
+        if (periodic.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw Invalid("Expected a periodicity flag.", "periodic");
+        var weights = item.GetProperty("weights");
+        RequireLength(weights, count, "weights");
+        foreach (var w in weights.EnumerateArray())
+            if (Number(w, "weights") <= 0) throw Invalid("Expected positive NURBS weights.", "weights");
+        var knots = item.GetProperty("knots");
+        var previous = double.NegativeInfinity;
+        foreach (var k in Elements(knots, "knots", count + degree + 1))
+        {
+            var knot = Number(k, "knots");
+            if (knot < previous) throw Invalid("Expected nondecreasing knots.", "knots");
+            previous = knot;
+        }
+        var pad = knots.GetArrayLength() - count - degree - 1;
+        if ((periodic.GetBoolean() ? pad < 1 || pad > degree : pad != 0)
+            || knots[degree].GetDouble() >= knots[knots.GetArrayLength() - degree - 1].GetDouble())
+            throw Invalid("The knot vector does not match the control points and degree.", "knots");
     }
 
     // Build and JSON validation both count enclosing groups, starting at zero for a branch item.

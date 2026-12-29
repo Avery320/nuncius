@@ -28,12 +28,47 @@ internal static class NuncChecks
         var cad = File.ReadAllText(Path.Combine(fixtures, "geometry-collection.json"));
         CheckGeometry(basic, cad);
         CheckGroup(Parse(File.ReadAllText(Path.Combine(fixtures, "geometry-collection-group.json"))));
+        CheckCurves(Parse(File.ReadAllText(Path.Combine(fixtures, "geometry-collection-curves.json"))));
         if (exchange)
             await CheckExchange(Parse(basic), JsonNode.Parse(cad)!, Console.ReadLine() ?? "");
     }
 
     static GeometryCollection Parse(string json) =>
         GeometryCollection.FromUtf8(System.Text.Encoding.UTF8.GetBytes(json));
+
+    static void CheckCurves(GeometryCollection fixture)
+    {
+        var diagnostics = new List<CollectionDiagnostic>();
+        var input = GeometryCollectionConverter.Unpack(fixture, 1000, diagnostics, null)!;
+        var wire = GeometryCollectionConverter.Build(input, 0.001, diagnostics, null)!;
+        var output = GeometryCollectionConverter.Unpack(wire, 1000, diagnostics, null)!;
+        Check(diagnostics.Count == 0, string.Join(", ", diagnostics));
+        var items = wire.Payload.GetProperty("branches")[0].GetProperty("items");
+        Check(items.EnumerateArray().Select(i => i.GetProperty("kind").GetString())
+            .SequenceEqual(new[] { "circle", "arc", "nurbs", "nurbs", "nurbs" }), "editable curve kinds");
+        var originals = fixture.Payload.GetProperty("branches")[0].GetProperty("items");
+        for (int i = 2; i < items.GetArrayLength(); i++)
+        {
+            var expected = originals[i];
+            Check(items[i].GetProperty("periodic").GetBoolean() == expected.GetProperty("periodic").GetBoolean()
+                && items[i].GetProperty("degree").GetInt32() == expected.GetProperty("degree").GetInt32()
+                && items[i].GetProperty("points").GetArrayLength() == expected.GetProperty("points").GetArrayLength(), $"NURBS {i} poles and seam");
+            foreach (var field in new[] { "weights", "knots" })
+                Check(items[i].GetProperty(field).EnumerateArray().Select(n => n.GetDouble())
+                    .SequenceEqual(expected.GetProperty(field).EnumerateArray().Select(n => n.GetDouble())), $"NURBS {i} {field}");
+        }
+        for (var i = 0; i < items.GetArrayLength(); i++)
+        {
+            using var a = ((GH_Curve)input.Branches[0][i]).Value;
+            using var b = ((GH_Curve)output.Branches[0][i]).Value;
+            Check(a.Domain == b.Domain && a.IsClosed == b.IsClosed && a.IsPeriodic == b.IsPeriodic, "curve domain and closure");
+            foreach (var f in new[] { 0, 0.08, 0.23, 0.5, 0.71, 0.94, 1 })
+            {
+                var t = a.Domain.ParameterAt(f);
+                Check(a.PointAt(t).DistanceTo(b.PointAt(t)) < 1e-6, $"curve {i} at {t}");
+            }
+        }
+    }
 
     static void CheckGeometry(string basic, string cad)
     {
